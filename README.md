@@ -47,7 +47,10 @@ apps/menubar/build.sh                 # → apps/menubar/dist/Tradewind.app
 4. **首次打开 Gatekeeper 放行**：签名无公证，直接双击会被拦截——到**系统设置 →
    隐私与安全性 → 仍要打开**（macOS 15 起右键「打开」已不能绕过，见 DESIGN §7.7）。
 5. 启动：点击菜单栏 Tradewind 图标，或终端 `tradewind start`（Ctrl+C 优雅退出并还原系统代理）。
-6. 升级：CLI+内核 `tradewind self-update`（自动回滚）；app 内关于页"检查更新"由 Sparkle 托管。
+6. 升级：CLI+内核 `tradewind self-update`（自动回滚）；网页面板 `tradewind self-update --panel`；
+   app 内关于页"检查更新"由 Sparkle 托管。守护每日自动检查三组件（CLI/内核/面板），
+   有新版本时系统通知一次，菜单栏右键出现「组件更新可用…」，关于页「组件更新」区块可
+   手动逐项升级（也可关检查：`tradewind settings set update_check_enabled off`）。
 
 注：重跑**旧版** DMG 会把数据目录里的 CLI 换回旧版（恢复：`tradewind self-update`）；
 「应用程序」里的 app 副本不会被降级（已装版本更新时安装器跳过）。习惯性拖拽到
@@ -66,7 +69,8 @@ cp -R bin ui ~/Library/Application\ Support/tradewind/          # 内核（含 s
 1. **首次打开 Gatekeeper 放行**：签名无公证，直接双击会被拦截——到**系统设置 →
    隐私与安全性 → 仍要打开**（macOS 15 起右键「打开」已不能绕过，见 DESIGN §7.7）。
 2. 启动：点击菜单栏 Tradewind 图标，或终端 `tradewind start`（Ctrl+C 优雅退出并还原系统代理）。
-3. 升级：`tradewind self-update`（CLI+内核自动回滚；app 内关于页"检查更新"由 Sparkle 托管）。
+3. 升级：`tradewind self-update`（CLI+内核自动回滚）；网页面板 `tradewind self-update --panel`；
+   app 内关于页"检查更新"由 Sparkle 托管。每日自动检查见上文「升级」段的更新中心说明。
 
 注：`version --check` / `self-update` 公开仓匿名可用（60 req/h/IP）；私有仓场景配置
 `release_token`：`gh auth token > ~/Library/Application\ Support/tradewind/release_token && chmod 600 ~/Library/Application\ Support/tradewind/release_token`。
@@ -89,7 +93,7 @@ tradewind stop                                           # SIGTERM 运行实例
 | 命令                                      | 说明                                       |
 | ----------------------------------------- | ------------------------------------------ |
 | `add <url> \| --file`                     | 导入订阅并置为当前                         |
-| `update [UID\|current\|all]`              | 手动更新订阅（remote 型）                  |
+| `update [UID\|current\|all]`              | 手动更新订阅（remote 型）；`update check [--json]` 检查三组件更新 |
 | `start [--no-sysproxy]`                   | 前台运行（冒烟/开发用 no-sysproxy 隔离）   |
 | `stop`                                    | 停止并精确还原系统代理                     |
 | `status [--json]`                         | 概览；`--json` 机器可读（壳专用）          |
@@ -101,6 +105,7 @@ tradewind stop                                           # SIGTERM 运行实例
 | `use <UID\|NAME>`                         | 切换当前订阅（快照回写 + 热重载）          |
 | `autostart on\|off\|status`               | LaunchAgent 开机自启（崩溃自动拉起）       |
 | `panel [--url]`                           | metacubexd 面板；`--url` 仅打印入口        |
+| `self-update [--core\|--panel]`           | 升级 CLI / 内核 / 网页面板（自动回滚）     |
 | `version`                                 | 版本                                       |
 
 命令分组补充（M3 批② c1）：`settings [get [--json] | set <key> <value> | reset]` 应用设置
