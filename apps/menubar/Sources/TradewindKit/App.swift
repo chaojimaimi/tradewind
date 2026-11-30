@@ -225,6 +225,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showQuitMenu(_ sender: NSStatusBarButton) {
         let menu = NSMenu()
+        // 批⑧ §2.6：任一组件（CLI/内核/面板）可更新 → 顶部插「组件更新可用…」+
+        // separator；点击落 About 页组件更新区块。WHY 纯函数判定（UpdateMenuEntry
+        // .shouldShow，输入 updates 投影报告）：F11 可单测不触网；菜单每次右键重建、
+        // report 由 PanelModel 5s/30s 刷新，无陈旧窗口面。
+        if UpdateMenuEntry.shouldShow(updates: model.report?.updates) {
+            let updateItem = NSMenuItem(title: UpdateMenuEntry.title,
+                                        action: #selector(openUpdateCenter), keyEquivalent: "")
+            updateItem.target = self
+            menu.addItem(updateItem)
+            menu.addItem(NSMenuItem.separator())
+        }
         let quit = NSMenuItem(title: "退出壳（内核继续运行）", action: #selector(quitShell), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
@@ -232,6 +243,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // WHY 借道 item.menu：NSStatusItem 弹出系统菜单需要 menu 归属；弹出后立即还原 nil
         statusItem?.button?.performClick(sender)
         DispatchQueue.main.async { [weak self] in self?.statusItem?.menu = nil }
+    }
+
+    /// 菜单「组件更新可用…」动作：开设置窗定向 About 页（组件更新区块含升级钮）。
+    @objc private func openUpdateCenter() {
+        openSettings(target: .about)
     }
 
     @objc private func quitShell() {
@@ -244,12 +260,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 全局监视器不接收本进程事件（popoverDidClose 注释），不收起则 popover 悬挂在
     /// 设置窗口之上；再 key 化窗口并激活应用（accessory 应用惯例）。
     /// WHY 非 private：URLScheme.swift 的 handleIncomingURL 扩展调用（同模块 internal）。
-    func openSettings() {
+    /// target 非 nil 时定向 pane（批⑧ §2.6：右键菜单更新项 → About 页组件更新区块）；
+    /// 既有调用点（菜单栏设置/Dock reopen/静默启动/URL 导入）不传参，行为不变。
+    func openSettings(target: SettingsPane? = nil) {
         if popover.isShown {
             popover.performClose(nil)
         }
         makeSettingsWindowIfNeeded()
-        settingsWindow?.showSettings()
+        settingsWindow?.showSettings(target: target)
     }
 
     // MARK: 最小主菜单（M3-plan §12 c3，评审 P2-2）

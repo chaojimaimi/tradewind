@@ -108,6 +108,15 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var busy = false
     /// 操作结果提示（3s 自动清除，PanelModel.toast 同形）
     @Published var toast: String?
+    /// 统一更新中心数据源（批⑧ §2.6）：load 时从 status --json updates 节同步；
+    /// nil=从未检查过/旧 CLI（UI 徽标「未知」降级，UpdateCenterLogic.statusBadge）。
+    @Published private(set) var updates: UpdateCenterReport?
+    /// 组件升级在途（busy 防重入 + 该行转圈；与检查互斥共用 updateCenterBusy 闸门）。
+    @Published private(set) var updateBusy: UpdateComponent?
+    /// 「立即检查」在途（与 updateBusy 互斥共用闸门；检查钮转圈数据源）。
+    @Published private(set) var checkBusy = false
+    /// 任一更新操作在途（检查/升级防重入总闸门，批⑧ §2.6 busy 防重入）。
+    var updateCenterBusy: Bool { updateBusy != nil || checkBusy }
 
     /// nil = CLI 不可用（壳降级口径：页面只读、写控件禁用）
     private let bridge: CoreBridge?
@@ -115,8 +124,11 @@ final class SettingsModel: ObservableObject {
     var available: Bool { bridge != nil }
     /// 主数据（settings get --json）读取失败标记（区分"加载中"与失败态）
     @Published private(set) var loadFailed = false
-    /// 测试钩子：置 busy 模拟在途（busy 防抖断言；生产路径写 performWrite 内部置位）
+    /// 测试钩子：置 busy 模拟写在途（busy 防抖断言；生产路径写 performWrite 内部置位）
     func testHooksSetBusy(_ value: Bool) { busy = value }
+
+    /// 测试钩子：置 updateBusy 模拟升级在途（防重入断言；生产路径 updateComponent 置位）
+    func testHooksSetUpdateBusy(_ component: UpdateComponent?) { updateBusy = component }
 
     init(bridge: CoreBridge?) {
         self.bridge = bridge
@@ -144,6 +156,51 @@ final class SettingsModel: ObservableObject {
         if let report = try? await bridge.status() {
             coreVersion = report.core.version.isEmpty ? nil : report.core.version
             currentProfileName = report.profile.name.isEmpty ? nil : report.profile.name
+            updates = report.updates // 批⑧：更新中心数据源同步（nil=从未检查过，如实覆盖）
+        }
+    }
+
+    // MARK: 统一更新中心（批⑧ §2.6：手动检查/组件升级；完成/失败 toast 走既有 showToast）
+
+    /// 立即检查（update check --json，120s）：成功 updates 落位 + toast；失败 toast。
+    /// WHY 手动检查无通知副作用：Go 侧 notify=false 保留 notified_tag 原值（批⑧ §2.2
+    /// 语义——通知专属调度通道，壳手动路径只刷新 UI 数据）。
+    func checkUpdates() async {
+        guard let bridge, !updateCenterBusy else { return } // 检查/升级在途防重入
+        checkBusy = true
+        defer { checkBusy = false }
+        do {
+            updates = try await bridge.updateCheckJSON()
+            showToast("检查完成")
+        } catch {
+            showToast("更新检查失败")
+        }
+    }
+
+    /// 组件升级（self-update [组件]，180s 写档）：busy 行转圈 + 总闸门防重入；
+    /// 成功后重拉权威态（updates 节/内核版本随升级重同步）。CLI 行升级会短暂中断
+    /// 代理连接（内核停止后拉起，与终端语义一致——按钮文案标注，方案 §2.6）。
+    func updateComponent(_ component: UpdateComponent) async {
+        guard let bridge, !updateCenterBusy else { return } // 防重入
+        updateBusy = component
+        defer { updateBusy = nil }
+        do {
+            switch component {
+            case .cli: try await bridge.selfUpdateJSON()
+            case .core: try await bridge.selfUpdateCoreJSON()
+            case .panel: try await bridge.selfUpdatePanelJSON()
+            }
+            showToast("\(component.title)升级完成")
+            await load() // 完成后再 refresh：updates 节/内核版本重同步
+        } catch CoreBridgeError.cliMessage(let message) {
+            // CLI error 字段文案透传（batch3 §3.4 口径：--json 恒退出 0，失败在 stdout JSON）
+            showToast("\(component.title)升级失败：\(message)")
+        } catch CoreBridgeError.timedOut {
+            // 超时=可能已部分生效（180s 档 SIGTERM 后 Go 侧 defer 清理不执行，审查 P3）：
+            // 面板残留由下次升级步 0 自愈，此处只提示重开确认权威态（performWrite 同款口径）
+            showToast("\(component.title)升级超时：可能已部分生效，请重开设置窗口确认")
+        } catch {
+            showToast("\(component.title)升级失败")
         }
     }
 

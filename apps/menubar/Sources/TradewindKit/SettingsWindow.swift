@@ -39,6 +39,18 @@ enum SettingsPane: String, CaseIterable, Identifiable, Equatable {
     }
 }
 
+/// 定向 pane 协调器（批⑧ §2.6）：右键菜单「组件更新可用…」点击 → openSettings(target:)
+/// 置位 pendingPane，ShellSettingsView onChange/onAppear 消费置 selection 后清位
+/// （复刻 importCoordinator.pendingURL → selection=.subs 先例）。WHY 消费即清位：
+/// 不清位则同目标二次触发无 change 事件，定向导航失效。
+@MainActor
+final class PaneCoordinator: ObservableObject {
+    @Published var pendingPane: SettingsPane?
+
+    /// 消费后清位（ShellSettingsView onChange 调用）。
+    func clear() { pendingPane = nil }
+}
+
 /// 设置窗口装配（M3-plan §11.2-2）：命令式 NSWindow 懒创建（App 层持单例），
 /// 780×540 对齐 demo .window，styleMask 含 closable/titled/miniaturizable
 /// 不含 resizable/fullScreen；关闭 = orderOut 保活（复开快）。
@@ -69,6 +81,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let guardModel: GuardModel
     /// tradewind:// 导入协调器（批④ §2.3）：pendingURL 驱动订阅页确认 alert
     private let importCoordinator: ImportCoordinator
+    /// 定向 pane 协调器（批⑧ §2.6）：showSettings(target:) 置位 pendingPane，视图消费。
+    /// WHY internal 非 private：单测断言落位语义（SettingsWindowTests 同款可见面）。
+    let paneCoordinator = PaneCoordinator()
 
     /// 生产由 App 层注入与 SettingsModel 同源的桥（§11.2-10 架构契约"壳只消费
     /// 机器可读输出"不变）+ 壳级 TrafficStore；单测显式装配（WHY 无默认值：
@@ -98,7 +113,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window.contentView = NSHostingView(rootView: ShellSettingsView(
             model: model, subsModel: subsModel, traffic: traffic,
             connectionsStore: connectionsStore, guardModel: guardModel,
-            importCoordinator: importCoordinator))
+            importCoordinator: importCoordinator,
+            paneCoordinator: paneCoordinator))
         super.init(window: window)
         window.delegate = self
     }
@@ -130,6 +146,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         Task { await subsModel.load() } // c3 订阅页数据（list --json）
         Task { await connectionsStore.start() } // c4 连接页 WS（关闭窗口时 stop，§11.2-3）
         guardModel.startPolling() // 批④守护 toast：窗口打开期轮询，关闭即停（窗口层兜底）
+    }
+
+    /// 打开设置窗口并定向 pane（批⑧ §2.6：右键菜单「组件更新可用…」→ About 页）。
+    /// pendingPane 由 ShellSettingsView onChange/onAppear 消费置 selection 后清位；
+    /// target=nil 不触碰既有 pending 态（刚消费过的落位不会被复活）。
+    func showSettings(target: SettingsPane?) {
+        paneCoordinator.pendingPane = target
+        showSettings()
     }
 
     // MARK: 关闭 = orderOut 保活（§11.2-2）
@@ -164,6 +188,10 @@ struct ShellSettingsView: View {
     /// 跨开关窗持久——用户上次停在非订阅页时收到 URL 事件，alert（只挂在订阅页）
     /// 永不出现且 pendingURL 静默滞留；观察 pendingURL 变化驱动选页回订阅页。
     @ObservedObject var importCoordinator: ImportCoordinator
+    /// 定向 pane 协调器（批⑧ §2.6；App 注入，右键菜单更新项据此落 About 页）。
+    /// WHY ObservedObject：同 importCoordinator——窗口保活、selection 持久，观察
+    /// pendingPane 变化驱动选页（消费即清位，同目标二次触发仍可导航）。
+    @ObservedObject var paneCoordinator: PaneCoordinator
     /// 增强链页模型（批③ B2 转正：@StateObject 本页装配，App 层装配面不变）
     @StateObject private var enhanceModel = EnhanceModel.live()
     /// 系统代理形态编辑模型（批④ §3.4：GeneralPane 消费，toast 并入窗口层）
@@ -189,6 +217,21 @@ struct ShellSettingsView: View {
         // pendingURL 到达即切回订阅页——确认 alert 的宿主与"导入后落点"同时对齐
         .onChange(of: importCoordinator.pendingURL) { newValue in
             if newValue != nil { selection = .subs }
+        }
+        // 定向 pane 落点（批⑧ §2.6）：右键菜单「组件更新可用…」→ About 页。
+        // onChange 覆盖窗口已开/曾开路径；onAppear 兜底首次创建窗路径（pendingPane
+        // 先于视图挂载置位时 onChange 无 change 事件可看——demo 初态 selection=.subs
+        // 的既有默认不受影响）。消费即清位。
+        .onChange(of: paneCoordinator.pendingPane) { pane in
+            guard let pane else { return }
+            selection = pane
+            paneCoordinator.clear()
+        }
+        .onAppear {
+            if let pane = paneCoordinator.pendingPane {
+                selection = pane
+                paneCoordinator.clear()
+            }
         }
     }
 

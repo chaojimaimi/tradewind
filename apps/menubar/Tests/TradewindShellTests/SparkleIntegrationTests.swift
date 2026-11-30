@@ -60,10 +60,14 @@ import Testing
             .appendingPathComponent("Sources/TradewindKit/UpdateModel.swift").path))
         #expect(!fm.fileExists(atPath: menubar
             .appendingPathComponent("Tests/TradewindShellTests/UpdateModelTests.swift").path))
-        // CoreBridge 两函数与专用超时档删除（漏删即编译断链或无消费面死代码）
+        // CoreBridge 退役面删除（漏删即编译断链或无消费面死代码）。
+        // 批⑧ §2.6 注记：self-update 桥复活 + update check 桥新增（统一更新中心），
+        // "selfUpdate" 自本批起不再入删除集——其超时档（120s/180s）与参数拼装契约
+        // 由 UpdateCenterBridgeTests 锁定；仍退役的是 version --check 桥（壳不消费，
+        // 守护/CLI 场景 fallback 定位不变，DESIGN #22）与批⑤专用超时档 updateTimeout。
         let coreBridge = try String(contentsOf: menubar
             .appendingPathComponent("Sources/TradewindKit/CoreBridge.swift"), encoding: .utf8)
-        for token in ["versionCheckJSON", "selfUpdate", "updateTimeout"] {
+        for token in ["versionCheckJSON", "updateTimeout"] {
             #expect(!coreBridge.contains(token), "CoreBridge retains \(token)")
         }
         // 壳源码零残留（UpdateCheckReport/SelfUpdateReport 定义在 UpdateModel.swift

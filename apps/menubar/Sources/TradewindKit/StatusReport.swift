@@ -44,6 +44,9 @@ struct StatusReport: Codable, Equatable {
     let tun: Tun?
     let profile: Profile
     let panelURL: String
+    /// 统一更新中心投影（批⑧ §2.6）：nil=从未检查过/旧 CLI 缺键（Go 侧指针 omitempty
+    /// 不输出该节——版本偏斜容忍，tun 同先例；投影已剥离 notified_tag 簿记）。
+    let updates: UpdateCenterReport?
 
     enum CodingKeys: String, CodingKey {
         case core
@@ -52,6 +55,7 @@ struct StatusReport: Codable, Equatable {
         case tun
         case profile
         case panelURL = "panel_url"
+        case updates
     }
 
     /// 解码单行 JSON 输出；解析失败显式报错（壳按降级态处理而非崩溃）。

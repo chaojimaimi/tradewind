@@ -222,6 +222,8 @@ struct AboutPane: View {
                 .padding(.top, 2)
             updateSection
                 .padding(.top, 14)
+            componentUpdateSection
+                .padding(.top, 14)
             VStack(spacing: 0) {
                 kv(label: "代理内核", value: "mihomo \(model.coreVersion ?? "—")（外挂 · self-update --core 可升级，失败自动回滚）")
                 kv(label: "Bundle ID", value: bundleID, monospaced: true)
@@ -285,6 +287,85 @@ struct AboutPane: View {
         .buttonStyle(.plain)
         .disabled(disabled)
         .accessibilityLabel(title)
+    }
+
+    // MARK: 组件更新区块（批⑧ §2.6：命令行/代理内核/网页面板统一更新中心——上方
+    // updateSection 是 Sparkle（壳 App 自身）专属区块，本区块零触碰 Sparkle 面；
+    // 数据源 model.updates（status --json updates 节同步 + update check 手动检查），
+    // 升级走 self-update 180s 写档。判定/tag 语义全在 CLI 侧，壳只消费投影）
+
+    /// 三组件行（current → latest + 状态徽标 +「升级」钮仅 available 可用、busy 行转圈）
+    /// + 脚行（上次检查 +「立即检查」busy 防重入）。
+    private var componentUpdateSection: some View {
+        SettingsSection(title: "组件更新") {
+            componentRow(.cli)
+            Divider().overlay(Theme.muted(scheme).opacity(0.2))
+            componentRow(.core)
+            Divider().overlay(Theme.muted(scheme).opacity(0.2))
+            componentRow(.panel)
+            Divider().overlay(Theme.muted(scheme).opacity(0.2))
+            checkedRow
+        }
+    }
+
+    /// 组件行：WHY CLI 行副文案标注连接中断——self-update 停内核再拉起，与终端
+    /// 升级语义一致（方案 §2.6 风险条目登记）；升级钮禁用面 = 桥不可用/非 available/
+    /// 任一更新操作在途（updateCenterBusy 总闸门）。
+    private func componentRow(_ component: UpdateComponent) -> some View {
+        let view = model.updates?.view(for: component)
+        return SettingsRow(label: component.title,
+                           subtitle: component == .cli ? "升级会短暂中断代理连接（内核停止后拉起）" : nil,
+                           boldLabel: true) {
+            HStack(spacing: 10) {
+                Text(componentVersionText(view))
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(Theme.muted(scheme))
+                BadgeView(text: UpdateCenterLogic.statusBadge(view))
+                if model.updateBusy == component {
+                    ProgressView().controlSize(.small) // 该组件升级在途：行内转圈
+                } else {
+                    updateButton("升级", disabled: !model.available
+                                    || !(view?.available == true)
+                                    || model.updateCenterBusy) {
+                        Task { await model.updateComponent(component) }
+                    }
+                    .accessibilityLabel("升级 \(component.title)")
+                }
+            }
+        }
+    }
+
+    /// 版本展示（current → latest 仅可更新态；视图缺失/未装落 "—"；ShellVersion.display
+    /// 补 v 前缀归一展示——判定基线仍在 Go 侧 release tag，壳不做本地比较）
+    private func componentVersionText(_ view: ComponentUpdateView?) -> String {
+        guard let view else { return "—" }
+        let current = ShellVersion.display(view.current ?? "")
+        guard view.available == true, let latest = view.latest, !latest.isEmpty else {
+            return current.isEmpty ? "—" : current
+        }
+        return "\(current) → \(ShellVersion.display(latest))"
+    }
+
+    /// 脚行：上次检查时间 +「立即检查」（busy 防重入；检查期转圈）。全组件失败轮
+    /// Go 侧 CheckedAt 置 0 → 显示「无」（不打 1970 时间戳，CLI human 输出同口径）。
+    /// 每日检查开关本批 CLI-only（settings set update_check_enabled），副文案登记。
+    private var checkedRow: some View {
+        SettingsRow(label: "上次检查",
+                    subtitle: "每日自动检查一次；可用 CLI 关闭：tradewind settings set update_check_enabled off") {
+            HStack(spacing: 10) {
+                Text(UpdateCenterLogic.checkedAtLabel(model.updates?.checkedAt))
+                    .font(.system(size: 12))
+                    .foregroundStyle(Theme.muted(scheme))
+                if model.checkBusy {
+                    ProgressView().controlSize(.small)
+                } else {
+                    updateButton("立即检查", disabled: !model.available || model.updateCenterBusy) {
+                        Task { await model.checkUpdates() }
+                    }
+                    .accessibilityLabel("立即检查组件更新")
+                }
+            }
+        }
     }
 
     /// Bundle ID（真机 app bundle 由 Info.plist 提供；开发态落安装标识兜底）
