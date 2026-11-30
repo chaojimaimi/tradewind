@@ -2,6 +2,7 @@ package store
 
 import (
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/chaojimaimi/tradewind/internal/paths"
@@ -54,6 +55,45 @@ func TestStateRoundTripKeepsEmptyBypass(t *testing.T) {
 	}
 	if svc.Bypass == nil || len(svc.Bypass) != 0 {
 		t.Fatalf("bypass got %#v, want non-nil empty slice", svc.Bypass)
+	}
+}
+
+// TestStateUpdatesRoundTrip 批⑧：updates 节往返保存；旧形态（无 updates）落盘
+// 不出现该键（指针 + omitempty——status --json 与旧 CLI 兼容基线）。
+func TestStateUpdatesRoundTrip(t *testing.T) {
+	home := paths.Home(t.TempDir())
+	st := DefaultState()
+	st.Updates = &UpdatesState{
+		CheckedAt: 1737500000,
+		CLI:       ComponentUpdate{Current: "v1", Latest: "v2", Available: true, NotifiedTag: "v2"},
+		Core:      ComponentUpdate{Current: "v1.19.34", Error: "内核未安装"},
+		Panel:     ComponentUpdate{Current: "1.277.1"},
+	}
+	if err := SaveState(home, st); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+	got, err := LoadState(home)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	if got.Updates == nil || got.Updates.CheckedAt != 1737500000 {
+		t.Fatalf("updates = %+v, want round-trip", got.Updates)
+	}
+	if got.Updates.CLI != st.Updates.CLI || got.Updates.Core != st.Updates.Core || got.Updates.Panel != st.Updates.Panel {
+		t.Fatalf("components = %+v, want %+v", got.Updates, st.Updates)
+	}
+
+	// 旧形态：nil updates → 文件无 updates 键
+	home2 := paths.Home(t.TempDir())
+	if err := SaveState(home2, DefaultState()); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(home2.StateFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"updates"`) {
+		t.Fatalf("nil updates must not be serialized: %s", data)
 	}
 }
 

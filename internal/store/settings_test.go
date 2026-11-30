@@ -139,6 +139,46 @@ func TestUpdateViaProxyExplicitValues(t *testing.T) {
 	}
 }
 
+func TestUpdateCheckEnabledRoundTrip(t *testing.T) {
+	// 批⑧：update_check_enabled yaml 往返 + nil 默认 true（复刻 update_via_proxy 先例）
+	home := paths.Home(t.TempDir())
+	s := DefaultSettings()
+	if !s.UpdateCheckEnabledOn() {
+		t.Fatal("nil update_check_enabled must default to true")
+	}
+	off := false
+	s.UpdateCheckEnabled = &off
+	if err := SaveSettings(home, s); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	got, err := LoadSettings(home)
+	if err != nil {
+		t.Fatalf("LoadSettings: %v", err)
+	}
+	if got.UpdateCheckEnabledOn() {
+		t.Fatal("explicit update_check_enabled=false must survive the round trip")
+	}
+	data, err := os.ReadFile(home.SettingsFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "update_check_enabled: false") {
+		t.Fatalf("settings.yaml must carry the key: %s", data)
+	}
+	// 默认值不落键（omitempty——旧 settings.yaml 零回归）
+	home2 := paths.Home(t.TempDir())
+	if err := SaveSettings(home2, DefaultSettings()); err != nil {
+		t.Fatal(err)
+	}
+	data2, err := os.ReadFile(home2.SettingsFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data2), "update_check_enabled") {
+		t.Fatalf("default (nil) must omit the key: %s", data2)
+	}
+}
+
 func TestSettingsValidateBypassWhitelist(t *testing.T) {
 	// 批④ §3.1（评审 P2-2/P2-4）：bypass 白名单下沉 Validate——手改 settings.yaml
 	// 经 LoadSettings 是唯一闸门（PAC JS 注入面在 /pac 合成前被拦）

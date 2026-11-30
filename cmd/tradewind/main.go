@@ -21,6 +21,7 @@ func usage() {
 Usage:
   tradewind add <url> | --file <path> [--name NAME]   import subscription (validated), becomes current
   tradewind update [UID|current|all]                  manual update (remote only); hot reload if running
+  tradewind update check [--json]                     check all components for updates (CLI/core/panel)
   tradewind start [--no-sysproxy]                     foreground run; Ctrl+C for graceful exit
   tradewind stop                                      SIGTERM the running instance
   tradewind status [--json]                           core / system proxy / subscription overview (--json for shells)
@@ -46,7 +47,7 @@ Usage:
   tradewind panel [--url]                             open metacubexd via the panel gateway (--url prints URL only)
   tradewind version                                   show app and core version
   tradewind version --check [--json]                  compare with the latest GitHub release
-  tradewind self-update [--core] [--json]             self-upgrade the CLI (--core: bundled mihomo, auto-rollback)
+  tradewind self-update [--core|--panel] [--json]     self-upgrade (--core: bundled mihomo, auto-rollback; --panel: web panel dist)
 
 Data directory defaults to ~/Library/Application Support/tradewind,
 override with ` + paths.EnvHome + ` (used by tests and smoke).
@@ -145,7 +146,26 @@ func cmdAdd(home paths.Home, args []string) error {
 	return app.Add(context.Background(), home, src)
 }
 
+// updateCheckRunner 是 `update check` 的可注入编排缝隙（测试验证分段解析路由，
+// 绝不触网）；生产实现见 runUpdateCheck。
+var updateCheckRunner = runUpdateCheck
+
 func cmdUpdate(home paths.Home, args []string) error {
+	// `update check [--json]` 分段解析（批⑧ §2.4）：Go flag 在首个非 flag 参数处
+	// 停止——单段 fs.Parse 会把 --json 吞为位置参数（subs delete / autostart status /
+	// enhance 三先例）。首位置参数命中 "check" 后对余参另建 FlagSet 解析。
+	// "check" 与订阅 UID 无碰撞（UID=8 位 hex + current/all 保留字）。
+	if len(args) > 0 && args[0] == "check" {
+		fs := flag.NewFlagSet("update check", flag.ContinueOnError)
+		asJSON := fs.Bool("json", false, "machine-readable single-line JSON")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return errors.New("usage: tradewind update check [--json]")
+		}
+		return updateCheckRunner(context.Background(), home, *asJSON)
+	}
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -155,6 +175,19 @@ func cmdUpdate(home paths.Home, args []string) error {
 		target = "current"
 	}
 	return app.Update(context.Background(), home, target)
+}
+
+// runUpdateCheck 生产编排：--json 恒退出 0 单行（错误折进组件 error 字段）；
+// human 模式逐组件一行——全组件失败也先打印报告（各组件 error 可见）再返回
+// err 走非零退出（评审 P3）。
+func runUpdateCheck(ctx context.Context, home paths.Home, asJSON bool) error {
+	if asJSON {
+		fmt.Println(app.CheckAllUpdatesJSONLine(ctx, home))
+		return nil
+	}
+	st, err := app.CheckAllUpdates(ctx, home, false)
+	app.PrintUpdateCheckReport(os.Stdout, st)
+	return err
 }
 
 func cmdStart(home paths.Home, args []string) error {
@@ -227,24 +260,35 @@ func cmdVersion(home paths.Home, args []string) error {
 func cmdSelfUpdate(home paths.Home, args []string) error {
 	fs := flag.NewFlagSet("self-update", flag.ContinueOnError)
 	withCore := fs.Bool("core", false, "also upgrade the bundled mihomo core from upstream latest (auto-rollback on failed handshake)")
+	withPanel := fs.Bool("panel", false, "upgrade the web panel (metacubexd dist) from upstream latest; no daemon restart needed")
 	asJSON := fs.Bool("json", false, "machine-readable single-line JSON (about pane self-update source)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("usage: tradewind self-update [--core] [--json]")
+		return errors.New("usage: tradewind self-update [--core|--panel] [--json]")
+	}
+	if *withCore && *withPanel {
+		return errors.New("--core 与 --panel 互斥（一次只升一个组件）；usage: tradewind self-update [--core|--panel] [--json]")
 	}
 	ctx := context.Background()
 	if *asJSON {
 		// --json 恒退出 0 契约（batch3 红线 2）：结果/错误均为 stdout 单行 JSON，进度走 stderr
+		if *withPanel {
+			fmt.Println(app.SelfUpdatePanelJSONLine(ctx, home))
+			return nil
+		}
 		fmt.Println(app.SelfUpdateJSONLine(ctx, home, *withCore))
 		return nil
 	}
 	env := app.ProductionEnv(ctx, home, os.Stdout)
 	var err error
-	if *withCore {
+	switch {
+	case *withPanel:
+		_, _, err = app.SelfUpdatePanel(ctx, home, env)
+	case *withCore:
 		_, err = app.SelfUpdateCore(ctx, home, env)
-	} else {
+	default:
 		_, err = app.SelfUpdate(ctx, home, env)
 	}
 	return err

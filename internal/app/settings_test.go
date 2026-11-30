@@ -628,3 +628,96 @@ func TestSettingsSetGatewayPortNoWarnWhenNotPAC(t *testing.T) {
 		t.Fatalf("no replay expected; calls %v", fake.calls)
 	}
 }
+
+// TestSettingsSetUpdateCheckEnabledForms 批⑧ 测试 9：update_check_enabled set/get
+// 往返（on/off/true/false/1/0 全形态经 parseSettingBool），指针落值。
+func TestSettingsSetUpdateCheckEnabledForms(t *testing.T) {
+	home := paths.Home(stubSocketDir(t))
+	seedRuntimeInputs(t, home)
+	for _, tc := range []struct {
+		value string
+		want  bool
+	}{
+		{"off", false}, {"false", false}, {"0", false},
+		{"on", true}, {"true", true}, {"1", true},
+	} {
+		if err := SettingsSet(context.Background(), home, "update_check_enabled", tc.value); err != nil {
+			t.Fatalf("set update_check_enabled=%s: %v", tc.value, err)
+		}
+		s, err := store.LoadSettings(home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.UpdateCheckEnabled == nil || s.UpdateCheckEnabledOn() != tc.want {
+			t.Fatalf("after set %q: UpdateCheckEnabled = %v, want *%t", tc.value, s.UpdateCheckEnabled, tc.want)
+		}
+	}
+	// 非法值显式报错
+	if err := SettingsSet(context.Background(), home, "update_check_enabled", "maybe"); err == nil {
+		t.Fatal("invalid bool: want error")
+	}
+}
+
+// TestSettingsSetUpdateCheckEnabledNoHotReload 批⑧ 测试 9（skipKernelReload 白名单
+// 断言）：内核运行中 set 本键 → 绝不触发 PUT /configs 热重载（reloadIfRunning 无
+// diff 闸门，误入 reload 路径会白断连接，最坏降级重启中断会话）。
+func TestSettingsSetUpdateCheckEnabledNoHotReload(t *testing.T) {
+	var reloads []string
+	home, cleanup := stubFullCore(t, &reloads)
+	defer cleanup()
+	seedRuntimeInputs(t, home)
+
+	if err := SettingsSet(context.Background(), home, "update_check_enabled", "off"); err != nil {
+		t.Fatalf("SettingsSet: %v", err)
+	}
+	if len(reloads) != 0 {
+		t.Fatalf("update_check_enabled must skip kernel reload; config calls = %v", reloads)
+	}
+	s, _ := store.LoadSettings(home)
+	if s.UpdateCheckEnabledOn() {
+		t.Fatal("update_check_enabled=false must persist")
+	}
+}
+
+// TestSettingsSetUpdateCheckEnabledNoteNotMisleading 批⑧ v1.2 注记①：本键不走
+// 「restart to apply」误导提示——键专属提示说明即时生效（调度器每 tick 重读）。
+func TestSettingsSetUpdateCheckEnabledNoteNotMisleading(t *testing.T) {
+	home := paths.Home(stubSocketDir(t))
+	seedRuntimeInputs(t, home)
+
+	var out string
+	var err error
+	out = captureStdout(t, func() {
+		err = SettingsSet(context.Background(), home, "update_check_enabled", "off")
+	})
+	if err != nil {
+		t.Fatalf("SettingsSet: %v", err)
+	}
+	// 只查英文误导短语（"无需重启"是合法中文提示，不能一刀切查"重启"字样）
+	if strings.Contains(out, "restart") {
+		t.Fatalf("update_check_enabled must not print the restart-to-apply note: %q", out)
+	}
+	if !strings.Contains(out, "即时生效") {
+		t.Fatalf("want the key-specific immediate-effect note: %q", out)
+	}
+}
+
+// TestSettingsSetSkipKernelReloadNoteUnchanged 对照：既有 skipKernelReload 键
+// （panel_enabled）的双行 restart 提示原样保留（零回归锚）。
+func TestSettingsSetSkipKernelReloadNoteUnchanged(t *testing.T) {
+	home := paths.Home(stubSocketDir(t))
+	seedRuntimeInputs(t, home)
+
+	var out string
+	var err error
+	out = captureStdout(t, func() {
+		err = SettingsSet(context.Background(), home, "panel_enabled", "off")
+	})
+	if err != nil {
+		t.Fatalf("SettingsSet: %v", err)
+	}
+	if !strings.Contains(out, "settings saved (restart Tradewind to apply this change)") ||
+		!strings.Contains(out, "note: restart Tradewind to apply this change") {
+		t.Fatalf("existing skip-keys must keep both restart notes: %q", out)
+	}
+}

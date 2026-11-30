@@ -156,3 +156,57 @@ func TestStatusJSONGuardKeys(t *testing.T) {
 		t.Fatalf("legacy state must omit guard keys: %s", line2)
 	}
 }
+
+// TestStatusJSONUpdatesProjection 批⑧ 测试 9：updates 节 omitempty 兼容基线
+// （无 updates 时输出与旧一致——节整体缺省）；有 updates 时经 view 投影剥离
+// notified_tag 簿记（不外泄调度通道内部状态）。
+func TestStatusJSONUpdatesProjection(t *testing.T) {
+	build := func(t *testing.T, st store.State) string {
+		t.Helper()
+		home := paths.Home(stubSocketDir(t))
+		if err := store.SaveState(home, st); err != nil {
+			t.Fatal(err)
+		}
+		r, err := Status(home)
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		out, err := StatusReport(home, r)
+		if err != nil {
+			t.Fatalf("StatusReport: %v", err)
+		}
+		line, err := MarshalStatusJSON(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return line
+	}
+
+	// 基线：从未检查过（Updates=nil）→ updates 节整体缺省（旧输出形态零回归）
+	base := build(t, store.DefaultState())
+	if strings.Contains(base, `"updates"`) {
+		t.Fatalf("nil updates must be omitted (old-CLI output baseline): %s", base)
+	}
+
+	// 有 updates → 节出现；notified_tag 剥离；available 保留
+	st := store.DefaultState()
+	st.Updates = &store.UpdatesState{
+		CheckedAt: 1737500000,
+		CLI:       store.ComponentUpdate{Current: "v0.5.0-m3f4", Latest: "v0.5.0-m3f5", Available: true, NotifiedTag: "v0.5.0-m3f5"},
+		Core:      store.ComponentUpdate{Current: "v1.19.34"},
+		Panel:     store.ComponentUpdate{Current: "1.277.1", Error: "面板版本不可识别"},
+	}
+	line := build(t, st)
+	if !strings.Contains(line, `"updates":`) || !strings.Contains(line, `"checked_at":1737500000`) {
+		t.Fatalf("updates section missing: %s", line)
+	}
+	if !strings.Contains(line, `"available":true`) || !strings.Contains(line, `"latest":"v0.5.0-m3f5"`) {
+		t.Fatalf("cli view fields missing: %s", line)
+	}
+	if strings.Contains(line, "notified_tag") {
+		t.Fatalf("view must strip notified_tag bookkeeping: %s", line)
+	}
+	if !strings.Contains(line, `"error":"面板版本不可识别"`) {
+		t.Fatalf("component error must survive projection: %s", line)
+	}
+}

@@ -28,6 +28,11 @@ import (
 // selfUpdateHandshakeTimeout 是 self-update 拉回内核后的就绪轮询窗口（batch3 §2.3 步 8）。
 const selfUpdateHandshakeTimeout = 15 * time.Second
 
+// maxPayload 是 tar 条目解包的总字节上限（512MB，防解压炸弹）。批⑧自
+// extractTarEntry 函数内局部 const 提升为包级：面板 dist tgz 解包（selfupdate_panel.go）
+// 复用同一上限，单一防线上收。
+const maxPayload = 512 << 20
+
 // selfUpdateEnv 是 self-update 家族（主体 / --core）的可注入编排环境：
 // 测试构造假编排（临时 plist、假二进制、记录式缝隙），绝不真出网/触碰 launchd。
 type selfUpdateEnv struct {
@@ -398,7 +403,6 @@ func extractTarEntry(tarball, want, dest string) error {
 		return fmt.Errorf("app: gunzip %s: %w", tarball, err)
 	}
 	defer gz.Close()
-	const maxPayload = 512 << 20
 	tr := tar.NewReader(gz)
 	for {
 		hdr, err := tr.Next()

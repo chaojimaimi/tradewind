@@ -414,3 +414,49 @@ func TestLatestReleaseDraftFilteredBeforeStablePick(t *testing.T) {
 		t.Fatalf("tag = %q, want stable after draft filtered", rel.Tag)
 	}
 }
+
+func TestRepoLatestReleaseQueriesGivenRepo(t *testing.T) {
+	// 批⑧ 最小泛化：RepoLatestRelease 按 repo 查询（metacubexd 面板组件数据源），
+	// 查询/过滤语义与 UpstreamLatestRelease 完全同源；UpstreamLatestRelease 行为不变
+	//（仍命中 mihomo 路径——既有 selfupdate_core_test 全绿即回归）。
+	fake := newFakeGitHub(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.RawQuery, "per_page=10") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		switch r.URL.Path {
+		case "/repos/MetaCubeX/metacubexd/releases":
+			_, _ = w.Write(releasesBody(t, []Release{
+				{Tag: "v1.278.0", Prerelease: false, Assets: []Asset{{ID: 7, Name: "compressed-dist.tgz", Size: 5}}},
+			}))
+		case "/repos/MetaCubeX/mihomo/releases":
+			_, _ = w.Write(releasesBody(t, []Release{
+				{Tag: "v1.19.99", Prerelease: false},
+			}))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	client := &Client{APIBase: fake.server.URL, Token: "", HTTP: fake.client}
+
+	rel, err := client.RepoLatestRelease(context.Background(), PanelDistRepo)
+	if err != nil || rel.Tag != "v1.278.0" {
+		t.Fatalf("RepoLatestRelease = %v, %v; want metacubexd tag", rel, err)
+	}
+	if _, ok := rel.AssetByName("compressed-dist.tgz"); !ok {
+		t.Fatal("compressed-dist.tgz asset must be locatable")
+	}
+	up, err := client.UpstreamLatestRelease(context.Background())
+	if err != nil || up.Tag != "v1.19.99" {
+		t.Fatalf("UpstreamLatestRelease = %v, %v; want mihomo tag (behavior unchanged)", up, err)
+	}
+	// 请求确实分别命中两仓路径（无分叉、无串仓）
+	paths := map[string]bool{}
+	for _, req := range fake.recorded(t) {
+		paths[req.path] = true
+	}
+	if !paths["/repos/MetaCubeX/metacubexd/releases?per_page=10"] ||
+		!paths["/repos/MetaCubeX/mihomo/releases?per_page=10"] {
+		t.Fatalf("requests = %v, want both repo paths", paths)
+	}
+}

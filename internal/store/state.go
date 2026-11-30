@@ -71,6 +71,26 @@ type CoreState struct {
 	Tun        bool   `json:"tun,omitempty"`
 }
 
+// ComponentUpdate 是统一更新中心单组件的检查结果（批⑧）。
+// NotifiedTag 是通知去重簿记（调度通道专属）：该 latest 已发过系统通知；
+// 展示投影（status/update check --json）必须剥离此字段，不外泄簿记。
+type ComponentUpdate struct {
+	Current     string `json:"current"`
+	Latest      string `json:"latest,omitempty"`
+	Available   bool   `json:"available"`
+	Error       string `json:"error,omitempty"`
+	NotifiedTag string `json:"notified_tag,omitempty"`
+}
+
+// UpdatesState 是统一更新中心的持久检查状态（state.json updates 节）。
+// CheckedAt=0 表示从未检查过（首装态，调度器据此尽快首查）。
+type UpdatesState struct {
+	CheckedAt int64           `json:"checked_at"`
+	CLI       ComponentUpdate `json:"cli"`
+	Core      ComponentUpdate `json:"core"`
+	Panel     ComponentUpdate `json:"panel"`
+}
+
 // State 是 state.json 的顶层结构：内核期望状态 + 系统代理备份。
 type State struct {
 	Core     CoreState     `json:"core"`
@@ -79,6 +99,10 @@ type State struct {
 	// WHY 放顶层而不放进 core 对象：markStopped 会整体重建 core，放进去会被清掉；
 	// 放顶层则跨停机、跨重启都在。旧文件无此键 = 空 = 首次启动。
 	LastForm string `json:"last_form,omitempty"`
+	// Updates 是统一更新中心检查状态（批⑧）。指针 + omitempty：旧数据无此节
+	// 不落盘（status --json 兼容基线）；updates 属可再生数据，旧 CLI 全量重写
+	// 丢此节可自愈（下次检查重写，F22）。
+	Updates *UpdatesState `json:"updates,omitempty"`
 }
 
 // DefaultState 返回"无残留"的初始状态。

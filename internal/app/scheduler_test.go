@@ -57,6 +57,31 @@ func TestDueForUpdateSemantics(t *testing.T) {
 	}
 }
 
+// TestDueForUpdateCheckSemantics 测试 5（批⑧ §2.3）：更新检查闸门纯函数——
+// 无记录/首装（CheckedAt=0）即查；刚查过（<24h）不查；满 24h 查。now 显式传参，
+// 无时钟缝依赖。
+func TestDueForUpdateCheckSemantics(t *testing.T) {
+	now := time.Unix(2000000, 0)
+	if !dueForUpdateCheck(&store.State{}, now) {
+		t.Fatal("no record must be due")
+	}
+	if !dueForUpdateCheck(&store.State{Updates: &store.UpdatesState{}}, now) {
+		t.Fatal("CheckedAt=0 (fresh install) must be due")
+	}
+	fresh := store.State{Updates: &store.UpdatesState{CheckedAt: now.Add(-23 * time.Hour).Unix()}}
+	if dueForUpdateCheck(&fresh, now) {
+		t.Fatal("checked <24h ago must not be due")
+	}
+	exact := store.State{Updates: &store.UpdatesState{CheckedAt: now.Add(-24 * time.Hour).Unix()}}
+	if !dueForUpdateCheck(&exact, now) {
+		t.Fatal("checked exactly 24h ago must be due (>= semantics)")
+	}
+	stale := store.State{Updates: &store.UpdatesState{CheckedAt: now.Add(-25 * time.Hour).Unix()}}
+	if !dueForUpdateCheck(&stale, now) {
+		t.Fatal("checked >24h ago must be due")
+	}
+}
+
 // subServer 按脚本依次返回订阅内容（每次调用取下一段；耗尽后重复最后一段）。
 func subServer(t *testing.T, hits *int, bodies ...string) *httptest.Server {
 	t.Helper()

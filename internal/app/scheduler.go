@@ -16,6 +16,8 @@ import (
 const (
 	schedulerInterval = 30 * time.Minute
 	cleanupInterval   = 24 * time.Hour
+	// updateCheckInterval 统一更新中心的检查间隔（批⑧：每日一次，可配置关停）。
+	updateCheckInterval = 24 * time.Hour
 )
 
 // startScheduler 在 start 运行循环内拉起单 goroutine 调度器（ctx 取消即退出）。
@@ -37,6 +39,9 @@ func schedulerLoop(ctx context.Context, home paths.Home) {
 		}
 		if err := autoUpdateRound(ctx, home); err != nil {
 			fmt.Printf("scheduler: auto update round: %v\n", err)
+		}
+		if err := updateCheckRound(ctx, home); err != nil {
+			fmt.Printf("scheduler: update check: %v\n", err)
 		}
 		if time.Since(lastCleanup) >= cleanupInterval {
 			lastCleanup = time.Now()
@@ -93,6 +98,39 @@ func autoUpdateRound(ctx context.Context, home paths.Home) error {
 		return nil
 	}
 	return ReloadIfRunning(ctx, home)
+}
+
+// updateCheckRound 统一更新中心的调度轮（批⑧ §2.3）：每 tick 读 state（只读不锁，
+// atomic rename 写保证无撕裂读）→ 开关关闭跳过 → 满 24h 才 CheckAllUpdates(notify=true)。
+// 失败仅记日志（调度环尽力而为面，绝不拖垮 start）。
+func updateCheckRound(ctx context.Context, home paths.Home) error {
+	st, err := store.LoadState(home)
+	if err != nil {
+		return err
+	}
+	settings, err := store.LoadSettings(home)
+	if err != nil {
+		return err
+	}
+	if !settings.UpdateCheckEnabledOn() {
+		return nil
+	}
+	if !dueForUpdateCheck(&st, time.Now()) {
+		return nil
+	}
+	_, err = CheckAllUpdates(ctx, home, true)
+	return err
+}
+
+// dueForUpdateCheck 更新检查闸门纯函数（now 显式传参，无时钟缝依赖）：
+// 无记录或 CheckedAt=0（首装）或距上次检查 ≥ 24h 即到期。
+// WHY 锚在 state 的 CheckedAt（持久）而非内存变量：守护重启不重查——区别于
+// 日志清理的内存闸门（F5）。
+func dueForUpdateCheck(st *store.State, now time.Time) bool {
+	if st.Updates == nil || st.Updates.CheckedAt == 0 {
+		return true
+	}
+	return now.Unix()-st.Updates.CheckedAt >= int64(updateCheckInterval/time.Second)
 }
 
 // autoUpdateItem 拉取单个到期订阅：内容 sha256 变更检测。

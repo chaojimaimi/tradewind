@@ -46,11 +46,21 @@ type Settings struct {
 	// 校验（白名单正则+条数上限）下沉 Validate：手改 settings.yaml 经 LoadSettings
 	// 是唯一闸门，PAC JS 注入面在 /pac 合成前被拦（批④ §3.1）。
 	BypassDomains []string `yaml:"bypass_domains,omitempty" json:"bypass_domains,omitempty"`
+	// UpdateCheckEnabled 统一更新中心每日检查开关（批⑧，nil=未设置 → 默认 true）。
+	// WHY 指针：复刻 update_via_proxy 先例——bool 零值无法区分"显式关闭"与
+	// "旧版 settings 缺键"，而该功能默认开启，误降级会静默停掉更新提示。
+	UpdateCheckEnabled *bool `yaml:"update_check_enabled,omitempty" json:"update_check_enabled,omitempty"`
 }
 
 // UpdateViaProxyEnabled 返回订阅拉取经自身代理的生效值（nil → true）。
 func (s Settings) UpdateViaProxyEnabled() bool {
 	return s.UpdateViaProxy == nil || *s.UpdateViaProxy
+}
+
+// UpdateCheckEnabledOn 返回统一更新中心每日检查的生效值（nil → true）。
+// 命名避让同名字段（Go 不允许方法与字段同名），On 后缀对齐 update_via_proxy 先例。
+func (s Settings) UpdateCheckEnabledOn() bool {
+	return s.UpdateCheckEnabled == nil || *s.UpdateCheckEnabled
 }
 
 // DefaultSettings 返回默认设置。

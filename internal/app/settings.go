@@ -14,8 +14,8 @@ import (
 )
 
 // settingsKeys 是 `settings set` 的白名单键（壳通用页可写集，M3-plan §11.2-5；
-// 批④ §3.1 增 pac_mode/bypass_domains）。
-var settingsKeys = []string{"mixed_port", "gateway_port", "panel_enabled", "allow_lan", "log_retention_days", "pac_mode", "bypass_domains"}
+// 批④ §3.1 增 pac_mode/bypass_domains；批⑧ 增 update_check_enabled）。
+var settingsKeys = []string{"mixed_port", "gateway_port", "panel_enabled", "allow_lan", "log_retention_days", "pac_mode", "bypass_domains", "update_check_enabled"}
 
 // SettingsGet 编排 `tradewind settings [get]`：--json 输出机器可读单行 JSON
 // （壳通用页初始值数据源），否则打印人读表。
@@ -56,6 +56,7 @@ func printSettingsTable(s store.Settings) {
 	fmt.Printf("log_retention_days: %d\n", s.LogRetentionDays)
 	fmt.Printf("pac_mode:           %t\n", s.PacMode)
 	fmt.Printf("bypass_domains:     %s\n", bypassDomainsDisplay(s.BypassDomains))
+	fmt.Printf("update_check_enabled: %t\n", s.UpdateCheckEnabledOn())
 }
 
 // bypassDomainsDisplay 人读 bypass 列表（空=未设置，生效值取 sysproxy 缺省集）。
@@ -69,17 +70,25 @@ func bypassDomainsDisplay(domains []string) string {
 // SettingsSet 编排 `tradewind settings set <key> <value>`：
 // 白名单键 + 完整写编排（M3-plan §11.2-4，mode.go 序列范本）。
 func SettingsSet(ctx context.Context, home paths.Home, key, value string) error {
-	// gateway_port/panel_enabled 与内核无关且由 start 进程内监听（panel.go）：跳过
-	// 内核 reload（评审 P2——全量 force 重载会白断连接，最坏路径引入 15s 降级重启），
-	// 仅落盘+Synthesize+重启提示
-	skipKernelReload := key == "gateway_port" || key == "panel_enabled"
+	// gateway_port/panel_enabled/update_check_enabled 与内核无关且由 start 进程内
+	// 监听/调度器消费：跳过内核 reload（评审 P2——全量 force 重载会白断连接，最坏
+	// 路径引入 15s 降级重启）。批⑧：update_check_enabled 必须在白名单——
+	// reloadIfRunning 在 CoreReachable 时无条件 PUT /configs?force=true（无 diff
+	// 闸门），PUT 失败还会走降级重启中断连接
+	skipKernelReload := key == "gateway_port" || key == "panel_enabled" || key == "update_check_enabled"
 	err := applySettingsMutationWith(ctx, home, func(s *store.Settings) error {
 		return settingsSetKey(s, key, value)
 	}, sysproxy.SystemRunner(), skipKernelReload)
 	if err != nil {
 		return err
 	}
-	if skipKernelReload {
+	switch {
+	case key == "update_check_enabled":
+		// 键专属提示（v1.2 注记①）：调度器每 tick 重读 settings，本键即时生效——
+		// 复用「restart to apply」文案是误导
+		fmt.Println("settings saved（更新检查开关即时生效，无需重启）")
+	case skipKernelReload:
+		fmt.Println("settings saved (restart Tradewind to apply this change)")
 		fmt.Println("note: restart Tradewind to apply this change")
 	}
 	return nil
@@ -131,11 +140,11 @@ func applySettingsMutationWith(ctx context.Context, home paths.Home, mutate func
 	if skipKernelReload {
 		// gateway_port 变更 × PAC 会话（批④ §3.2 评审二轮 P1-3）：网关仍监听旧端口
 		// 直到 start 重启——不重放（重放=指向无人监听端口，制造死链）；仅警告，
-		// 重启后 start 路径以新端口 Apply 自然收敛
+		// 重启后 start 路径以新端口 Apply 自然收敛。「settings saved」提示由
+		// SettingsSet 按键打印（批⑧：update_check_enabled 即时生效不走 restart 文案）
 		if msg, needed := gatewayPortChangeWarning(home, settings, gatewayPortBefore); needed {
 			fmt.Println("warning: " + msg)
 		}
-		fmt.Println("settings saved (restart Tradewind to apply this change)")
 		return nil
 	}
 	if !CoreReachable(home) {
@@ -284,7 +293,7 @@ func settingsSetKey(s *store.Settings, key, value string) error {
 		case "log_retention_days":
 			s.LogRetentionDays = n
 		}
-	case "panel_enabled", "allow_lan", "pac_mode":
+	case "panel_enabled", "allow_lan", "pac_mode", "update_check_enabled":
 		b, err := parseSettingBool(value)
 		if err != nil {
 			return fmt.Errorf("app: settings set: %s wants on|off, got %q", key, value)
@@ -296,6 +305,9 @@ func settingsSetKey(s *store.Settings, key, value string) error {
 			s.AllowLan = b
 		case "pac_mode":
 			s.PacMode = b
+		case "update_check_enabled":
+			// 指针形态（批⑧）：nil=缺键默认 true，显式写入才落值
+			s.UpdateCheckEnabled = &b
 		}
 	case "bypass_domains":
 		// 逗号分隔（批④ §3.1）：空=恢复缺省（nil → 生效值取 sysproxy 缺省集）；

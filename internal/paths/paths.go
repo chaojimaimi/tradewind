@@ -76,6 +76,10 @@ func (h Home) GeoSite() string          { return h.join("geosite.dat") }
 // UIDir 是面板网关静态托管的 metacubexd 资源目录（M1-plan §1.3）。
 func (h Home) UIDir() string { return h.join("ui") }
 
+// UIVersionFile 是面板版本 sidecar（批⑧ §2.5：{tag, app_version, updated_at}）。
+// WHY 放 home 层不放 ui/ 内：换目录（rename）不连带、回滚不丢。
+func (h Home) UIVersionFile() string { return h.join("ui.version") }
+
 // PanelTokenFile 是面板网关凭据文件（32 字节 hex，600，首启生成）。
 func (h Home) PanelTokenFile() string { return h.join("panel_token") }
 

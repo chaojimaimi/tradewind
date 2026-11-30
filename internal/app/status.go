@@ -111,6 +111,9 @@ type StatusJSON struct {
 	Tun      statusTunJSON      `json:"tun"`
 	Profile  statusProfileJSON  `json:"profile"`
 	PanelURL string             `json:"panel_url"`
+	// Updates 统一更新中心投影（批⑧）。指针 + omitempty：从未检查过（旧 state）
+	// 不输出该节——旧 CLI 输出形态零回归基线；投影剥离 notified_tag 簿记。
+	Updates *updatesCheckJSON `json:"updates,omitempty"`
 }
 
 // StatusReport 组装机器可读状态。只读：panel 凭据走只读访问器，
@@ -138,6 +141,12 @@ func StatusReport(home paths.Home, r Report) (StatusJSON, error) {
 		if item, ok := idx.CurrentItem(); ok {
 			out.Profile = statusProfileJSON{UID: item.UID, Name: item.Name}
 		}
+	}
+	// updates 投影（批⑧）：state 从未检查过（Updates=nil）→ 节整体缺省；
+	// 读失败静默降级（status 只读如实上报，同 tun/index 先例）
+	if st, err := store.LoadState(home); err == nil && st.Updates != nil {
+		view := projectUpdates(st.Updates)
+		out.Updates = &view
 	}
 	out.PanelURL = panelURLIfReachable(home)
 	return out, nil

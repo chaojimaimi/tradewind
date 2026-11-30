@@ -41,6 +41,10 @@ const Repo = "chaojimaimi/tradewind"
 // UpstreamRepo 是 mihomo 上游仓（PUBLIC，prerelease=false，latest 端点可用）。
 const UpstreamRepo = "MetaCubeX/mihomo"
 
+// PanelDistRepo 是 metacubexd 上游仓（PUBLIC，compressed-dist.tgz 发布地，
+// 批⑧ 统一更新中心的面板组件数据源）。
+const PanelDistRepo = "MetaCubeX/metacubexd"
+
 // assetTimeout 是单次 API 请求/资产下载的超时（60s/资产，batch3 §2.3 步 2）。
 const assetTimeout = 60 * time.Second
 
@@ -143,7 +147,14 @@ func (c *Client) LatestRelease(ctx context.Context) (*Release, error) {
 // 上游顶部出现 prerelease 时 --core 改取最新稳定版，语义对齐官方 latest 端点，
 // 方向更安全，属显式声明的行为变化。
 func (c *Client) UpstreamLatestRelease(ctx context.Context) (*Release, error) {
-	return c.latestRelease(ctx, UpstreamRepo)
+	return c.RepoLatestRelease(ctx, UpstreamRepo)
+}
+
+// RepoLatestRelease 是按仓查询 latest 的公开形态（批⑧ 最小泛化：既有私有方法
+// latestRelease 本已参数化 repo，公开化仅供面板组件查 metacubexd——查询/过滤
+// 语义与 UpstreamLatestRelease 完全同源，无行为分叉）。
+func (c *Client) RepoLatestRelease(ctx context.Context, repo string) (*Release, error) {
+	return c.latestRelease(ctx, repo)
 }
 
 // latestRelease 按仓查询最新 release（两级过滤，F12）：per_page=10 → 过滤 draft →

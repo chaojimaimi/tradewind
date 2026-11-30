@@ -63,6 +63,9 @@ func TestSubpaths(t *testing.T) {
 		"geoip.metadb":      home.GeoIP,
 		"geosite.dat":       home.GeoSite,
 		"profiles/a1.yaml":  func() string { return home.ProfileFile("a1.yaml") },
+		// 批⑧：面板版本 sidecar 落 home 层（换目录不连带、回滚不丢）
+		"ui.version": home.UIVersionFile,
+		"ui":         home.UIDir,
 	}
 	// 文件布局锁定（M0-plan §3），路径错误会破坏 SAFE_PATHS 与恢复语义
 	for want, fn := range cases {

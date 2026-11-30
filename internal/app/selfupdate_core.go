@@ -229,12 +229,19 @@ func verifyUpstreamDigest(asset release.Asset, path string) error {
 }
 
 // downloadUpstreamAssetToFile 下载上游资产到 dest（0600；octet-stream 单通道）。
+// 批⑧ 委托 repo 参数化变体（面板 dist 走 metacubexd 仓），mihomo 路径行为零变化。
 func downloadUpstreamAssetToFile(ctx context.Context, client *release.Client, asset release.Asset, dest string) error {
+	return downloadRepoAssetToFile(ctx, client, release.UpstreamRepo, asset, dest)
+}
+
+// downloadRepoAssetToFile 是下载 helper 的 repo 参数化形态（批⑧ §2.5 步 2 泛化：
+// 原实现硬编码 mihomo repo，面板 compressed-dist.tgz 需同通道下载自另一仓）。
+func downloadRepoAssetToFile(ctx context.Context, client *release.Client, repo string, asset release.Asset, dest string) error {
 	f, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {
 		return fmt.Errorf("app: create %s: %w", dest, err)
 	}
-	n, err := client.DownloadUpstreamAsset(ctx, release.UpstreamRepo, asset, f)
+	n, err := client.DownloadUpstreamAsset(ctx, repo, asset, f)
 	closeErr := f.Close()
 	if err != nil {
 		return fmt.Errorf("app: download upstream asset %d: %w", asset.ID, err)
