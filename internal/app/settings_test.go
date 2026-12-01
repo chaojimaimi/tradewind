@@ -144,7 +144,7 @@ func TestSettingsSetMixedPortRetargetWhenApplied(t *testing.T) {
 	var fake fakeNetRunner
 	err := applySettingsMutationWith(context.Background(), home, func(s *store.Settings) error {
 		return settingsSetKey(s, "mixed_port", "17890")
-	}, &fake, false)
+	}, &fake)
 	if err != nil {
 		t.Fatalf("applySettingsMutationWith: %v", err)
 	}
@@ -180,7 +180,7 @@ func TestSettingsSetRetargetApplyFailureExplicitError(t *testing.T) {
 	fake := fakeNetRunner{applyFailure: "simulated permission failure"}
 	err := applySettingsMutationWith(context.Background(), home, func(s *store.Settings) error {
 		return settingsSetKey(s, "mixed_port", "17890")
-	}, &fake, false)
+	}, &fake)
 	if err == nil {
 		t.Fatal("retarget apply failure: want explicit error")
 	}
@@ -210,7 +210,7 @@ func TestSettingsSetReloadFailureNoRetarget(t *testing.T) {
 	var fake fakeNetRunner
 	err := applySettingsMutationWith(context.Background(), home, func(s *store.Settings) error {
 		return settingsSetKey(s, "mixed_port", "17890")
-	}, &fake, false)
+	}, &fake)
 	if err == nil {
 		t.Fatal("reload failure with no manageable core: want error")
 	}
@@ -234,7 +234,7 @@ func TestSettingsSetNotRunningNoRetarget(t *testing.T) {
 	var fake fakeNetRunner
 	err := applySettingsMutationWith(context.Background(), home, func(s *store.Settings) error {
 		return settingsSetKey(s, "mixed_port", "17890")
-	}, &fake, false)
+	}, &fake)
 	if err != nil {
 		t.Fatalf("not-running path: %v", err)
 	}
@@ -264,7 +264,7 @@ func TestSettingsResetRestoresDefaults(t *testing.T) {
 	if err := applySettingsMutationWith(context.Background(), home, func(s *store.Settings) error {
 		*s = store.DefaultSettings()
 		return nil
-	}, &fake, false); err != nil {
+	}, &fake); err != nil {
 		t.Fatalf("SettingsReset: %v", err)
 	}
 	got, err := store.LoadSettings(home)
@@ -423,7 +423,7 @@ func TestSettingsSetPacFlipReplaysFormSwitch(t *testing.T) {
 	err := applySettingsMutationWith(context.Background(), home, func(s *store.Settings) error {
 		s.PacMode = true
 		return nil
-	}, &fake, false)
+	}, &fake)
 	if err != nil {
 		t.Fatalf("pac flip replay: %v", err)
 	}
@@ -489,7 +489,7 @@ func TestSettingsSetPacFlipToManualReplaysRestore(t *testing.T) {
 	if err := applySettingsMutationWith(context.Background(), home, func(s *store.Settings) error {
 		s.PacMode = false
 		return nil
-	}, &fake, false); err != nil {
+	}, &fake); err != nil {
 		t.Fatalf("pac->manual replay: %v", err)
 	}
 	joined := make([]string, 0, len(fake.calls))
@@ -530,7 +530,7 @@ func TestSettingsSetPacFlipGatewayUnreachableSkips(t *testing.T) {
 		err = applySettingsMutationWith(context.Background(), home, func(s *store.Settings) error {
 			s.PacMode = true
 			return nil
-		}, &fake, false)
+		}, &fake)
 	})
 	if err != nil {
 		t.Fatalf("guard skip must not error: %v", err)
@@ -562,7 +562,7 @@ func TestSettingsSetPacFlipNotAppliedPreconfig(t *testing.T) {
 	err := applySettingsMutationWith(context.Background(), home, func(s *store.Settings) error {
 		s.PacMode = true
 		return nil
-	}, &fake, false)
+	}, &fake)
 	if err != nil {
 		t.Fatalf("preconfig: %v", err)
 	}
@@ -589,7 +589,7 @@ func TestSettingsSetGatewayPortWarnsNoReplay(t *testing.T) {
 		err = applySettingsMutationWith(context.Background(), home, func(s *store.Settings) error {
 			s.GatewayPort = 19097
 			return nil
-		}, &fake, true)
+		}, &fake)
 	})
 	if err != nil {
 		t.Fatalf("gateway_port change: %v", err)
@@ -616,7 +616,7 @@ func TestSettingsSetGatewayPortNoWarnWhenNotPAC(t *testing.T) {
 		err = applySettingsMutationWith(context.Background(), home, func(s *store.Settings) error {
 			s.GatewayPort = 19097
 			return nil
-		}, &fake, true)
+		}, &fake)
 	})
 	if err != nil {
 		t.Fatalf("gateway_port change: %v", err)

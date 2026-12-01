@@ -200,7 +200,7 @@ func TestSettingsMutationReplaysPACWithRunningPort(t *testing.T) {
 	if err := applySettingsMutationWith(context.Background(), home, func(s *store.Settings) error {
 		s.PacMode = true
 		return nil
-	}, &fake, false); err != nil {
+	}, &fake); err != nil {
 		t.Fatalf("pac flip replay: %v", err)
 	}
 	if len(*probed) == 0 || (*probed)[0] != gwPortState {
