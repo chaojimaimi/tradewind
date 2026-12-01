@@ -13,9 +13,12 @@ import (
 // fakeNetRunner 记录全部 networksetup 调用（断言零调用/调用序列的关键），
 // 读命令返回单服务 Wi-Fi 的合法输出——绝不触碰真实系统代理。
 // autoURL/autoEnabled 可配置自动代理读回态（PAC 备份矩阵用）。
+// failSets 按写入动作名注入失败（批⑩ P2-4 Restore 失败/成功分流注入用）：
+// 仅命中 -set* 动作名，-get* 读命令不受影响。
 type fakeNetRunner struct {
 	calls        [][]string
 	applyFailure string // 非空时写入命令返回错误（模拟权限失败）
+	failSets     map[string]bool
 	autoURL      string
 	autoEnabled  bool
 }
@@ -45,6 +48,9 @@ func (f *fakeNetRunner) Run(args ...string) (string, error) {
 		return fmt.Sprintf("URL: %s\nEnabled: %s", url, enabled), nil
 	}
 	// 写命令（-set*）
+	if f.failSets[action] {
+		return "", fmt.Errorf("simulated failure on %s", action)
+	}
 	if f.applyFailure != "" {
 		return "", fmt.Errorf("simulated: %s", f.applyFailure)
 	}
@@ -139,6 +145,8 @@ func TestSysProxyOnManualGoldenSequence(t *testing.T) {
 		{"-setsecurewebproxy", "Wi-Fi", "127.0.0.1", "7897"},
 		{"-setsocksfirewallproxy", "Wi-Fi", "127.0.0.1", "7897"},
 		{"-setproxybypassdomains", "Wi-Fi", "127.0.0.1", "localhost", "*.local", "169.254/16"},
+		// 批⑩ P2-5：manual 会话期望态=autoproxy off（并存自备 PAC 在会话期间暂停）
+		{"-setautoproxystate", "Wi-Fi", "off"},
 	}
 	if len(fake.calls) != len(want) {
 		t.Fatalf("call count = %d, want %d; calls: %v", len(fake.calls), len(want), fake.calls)
@@ -280,9 +288,12 @@ func TestSysProxyOnPACGatewayUnreachable(t *testing.T) {
 }
 
 func TestSysProxyOnApplyFailureRollsBack(t *testing.T) {
-	// 写入失败：立即回滚备份，applied=false（绝不留半应用状态）
+	// 写入失败：立即回滚备份，applied=false（绝不留半应用状态）。
+	// failSets 只挂 -setwebproxy：Apply 首条写入即败；备份三项均为禁用态（还原段
+	// 无 -setwebproxy）→ Restore 全部成功，走「Restore 成功 → applied=false」分支
+	// （批⑩ P2-4 分流：仅 Restore 也失败才保持 applied=true）
 	home := paths.Home(stubSocketDir(t))
-	fake := &fakeNetRunner{applyFailure: "permission denied"}
+	fake := &fakeNetRunner{failSets: map[string]bool{"-setwebproxy": true}}
 	if err := sysProxyOnWith(home, 7897, fake, sysproxy.FormManual); err == nil {
 		t.Fatal("apply failure: want error")
 	}
