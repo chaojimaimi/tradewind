@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -15,8 +16,12 @@ import (
 
 // Update 手动更新订阅（target: UID | current | all）。
 // 仅对 remote 型生效；file 型明确报错跳过（本地文件无更新语义，M0-plan §4）。
-// 成功后内核在跑 → 重新合成 + 热重载（ReloadIfRunning）；未运行 → 仅落盘。
-// mutation.lock 覆盖 fetch→SaveIndex→Synthesize→PUT 全程，与调度器互斥（M2-plan §2.2）。
+// 批⑪ G2：单条失败不再中断其余——收集错误继续；**成功条目此时已换血订阅文件**，
+// 旧实现因后续某条失败提前 return，跳过 SaveIndex/Reload，使其停留在「索引与内核
+// 双旧」态（调度器按旧 Updated 判 due 重拉、内容 sha 相同又跳过 reload，永不自愈）。
+// 现在有任何成功条目必落盘 profiles.yaml 并热重载；全失败/全 skip 的文案与退出码
+// 语义保持。mutation.lock 覆盖 fetch→SaveIndex→Synthesize→PUT 全程，与调度器互斥
+// （M2-plan §2.2）。
 func Update(ctx context.Context, home paths.Home, target string) error {
 	lock, err := AcquireMutationLock(home)
 	if err != nil {
@@ -39,6 +44,7 @@ func Update(ctx context.Context, home paths.Home, target string) error {
 		return err
 	}
 	var updated, skipped []string
+	var errs []error
 	for _, uid := range uids {
 		item, ok := idx.ByUID(uid)
 		if !ok {
@@ -49,7 +55,9 @@ func Update(ctx context.Context, home paths.Home, target string) error {
 			continue
 		}
 		if err := updateOne(ctx, home, settings, item); err != nil {
-			return fmt.Errorf("app: update %s (%s): %w", uid, item.Name, err)
+			// 单个失败不中断其余（与订阅批量更新语义一致）
+			errs = append(errs, fmt.Errorf("app: update %s (%s): %w", uid, item.Name, err))
+			continue
 		}
 		updated = append(updated, fmt.Sprintf("%s (%s)", uid, item.Name))
 	}
@@ -57,13 +65,21 @@ func Update(ctx context.Context, home paths.Home, target string) error {
 		fmt.Println("skip:", s)
 	}
 	if len(updated) == 0 {
+		if len(errs) > 0 {
+			return errors.Join(errs...)
+		}
 		return fmt.Errorf("app: nothing updated (%s)", strings.Join(skipped, "; "))
 	}
 	if err := store.SaveIndex(home, idx); err != nil {
-		return err
+		// 索引是 reload 的前提，落盘失败直接返回聚合错误
+		errs = append(errs, err)
+		return errors.Join(errs...)
 	}
 	fmt.Println("updated:", strings.Join(updated, ", "))
-	return ReloadIfRunning(ctx, home)
+	if relErr := ReloadIfRunning(ctx, home); relErr != nil {
+		errs = append(errs, relErr)
+	}
+	return errors.Join(errs...)
 }
 
 // DefaultUpdateInterval 是订阅自动更新间隔的默认值（秒，=24h）。
