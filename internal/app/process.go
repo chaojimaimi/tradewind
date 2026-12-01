@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -58,12 +59,27 @@ func processAlive(pid int) bool {
 }
 
 // processCommand 返回进程命令行（ps）；进程不存在返回空串。
-func processCommand(pid int) string {
+// 批⑪ E7：包级 var 供测试注入命令行桩（身份判定的唯一数据源缝；生产调用点
+// stop.go/reload.go/lifecycle.go 语义不变）。
+var processCommand = func(pid int) string {
 	out, err := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// argv0Base 取命令行首段 basename（严格大小写）——身份判定只认「可执行文件叫什么」，
+// 不认路径里出现的子串（仓库目录 tradewind/ 与壳 Tradewind.app 都会让 Contains 误判）。
+// 局限登记（v1.1）：strings.Fields 按空白切分，可执行路径含空格的进程（ps -o command=
+// 输出无引号保护）首段会被截断误判——现网落点 /opt/homebrew/bin/tradewind 与 bin/mihomo
+// 均无空格，接受；go run/dlv 产物的临时可执行名仍叫 tradewind（取包名），不被收窄。
+func argv0Base(cmdline string) string {
+	fields := strings.Fields(cmdline)
+	if len(fields) == 0 {
+		return ""
+	}
+	return filepath.Base(fields[0])
 }
 
 // killProcessGracefully SIGTERM → 等待 killGrace → SIGKILL。
@@ -97,12 +113,16 @@ func waitForExit(pid int, grace time.Duration) bool {
 	return !processAlive(pid)
 }
 
-// pidCommandIsCore 校验孤儿内核身份：命令行含 "-d <dataDir>" 才允许动手（防 pid 复用误杀）。
+// pidCommandIsCore 校验孤儿内核身份：可执行名必须是 mihomo 且命令行含
+// "-d <dataDir>"（两条件缺一不可；防 pid 复用误杀）。
 func pidCommandIsCore(pid int, home paths.Home) bool {
-	return strings.Contains(processCommand(pid), "-d "+home.String())
+	cmd := processCommand(pid)
+	return argv0Base(cmd) == "mihomo" && strings.Contains(cmd, "-d "+home.String())
 }
 
-// pidCommandIsTradewind 校验 pidfile 进程身份：命令行含 tradewind 才允许 SIGTERM（防 pid 复用误杀）。
+// pidCommandIsTradewind 校验 pidfile 进程身份：可执行 basename 严格等于 tradewind
+// 才允许 SIGTERM（防 pid 复用误杀；壳 Tradewind.app 的 basename 是 Tradewind，
+// 大小写不命中——壳进程不经本判定路径）。
 func pidCommandIsTradewind(pid int) bool {
-	return strings.Contains(processCommand(pid), "tradewind")
+	return argv0Base(processCommand(pid)) == "tradewind"
 }

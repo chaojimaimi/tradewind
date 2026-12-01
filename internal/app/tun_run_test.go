@@ -236,11 +236,26 @@ func TestCleanupResiduesTunAnchorMissing(t *testing.T) {
 	}
 }
 
-// startCmdlineOrphan 起一个命令行含 "-d <home>" 的存活进程（孤儿身份桩；TUN 分支
-// 只判身份/存活并走服务请求——桩客户端是 no-op，进程不被触碰）。
+// startCmdlineOrphan 起一个「可执行 basename=mihomo 且命令行含 -d <home>」的存活
+// 进程（孤儿身份桩；TUN 分支只判身份/存活并走服务请求——桩客户端是 no-op，进程
+// 不被触碰）。批⑪ E7 起 pidCommandIsCore 只认 argv0 basename——旧夹具用 sh 当
+// argv0（命令行尾部拼 -d <home>）不再构成内核身份，故拷贝系统 sh 为临时
+// bin/mihomo 再运行：ps 命令行 = "<...>/bin/mihomo -c ... -d <home>"。
 func startCmdlineOrphan(t *testing.T, home paths.Home) int {
 	t.Helper()
-	cmd := exec.Command("sh", "-c", "while :; do sleep 5; done", "tw-orphan", "-d", home.String())
+	binDir := filepath.Join(home.String(), "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(binDir, "mihomo")
+	data, err := os.ReadFile("/bin/sh")
+	if err != nil {
+		t.Fatalf("read /bin/sh: %v", err)
+	}
+	if err := os.WriteFile(bin, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bin, "-c", "while :; do sleep 5; done", "tw-orphan", "-d", home.String())
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("spawn orphan stub: %v", err)
 	}
