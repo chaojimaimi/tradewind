@@ -98,7 +98,9 @@ func SettingsSet(ctx context.Context, home paths.Home, key, value string) error 
 // （mixed_port 被定制且 sysproxy applied 时同样触发 retarget 联动）。
 func SettingsReset(ctx context.Context, home paths.Home) error {
 	return applySettingsMutationWith(ctx, home, func(s *store.Settings) error {
-		*s = store.DefaultSettings()
+		tun := s.TunEnabled          // 批⑪ G1：tun_enabled 只能由 tun on/off 编排改写（settings set 已封死直写）；
+		*s = store.DefaultSettings() // reset 不得绕过编排制造「settings 说关、root TUN 核在跑」的漂移
+		s.TunEnabled = tun
 		return nil
 	}, sysproxy.SystemRunner())
 }

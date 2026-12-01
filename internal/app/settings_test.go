@@ -247,6 +247,36 @@ func TestSettingsSetNotRunningNoRetarget(t *testing.T) {
 	}
 }
 
+// TestSettingsResetPreservesTunEnabled 批⑪ G1（T1）：reset 不得覆盖 TUN 形态标记。
+// tun_enabled 只能由 `tun on|off` 编排改写（settings set 直写已封死）；reset 把它
+// 清零会制造「settings 说关、root TUN 核在跑」的漂移——特权服务 adoptOrphans 有
+// 快照即重拉 root 核，LaunchAgent 又按 TunEnabled=false 起用户态核 → 双核争端口。
+// 关闭 TUN 的唯一入口是 `tradewind tun off` 编排。
+func TestSettingsResetPreservesTunEnabled(t *testing.T) {
+	home := paths.Home(stubSocketDir(t))
+	seedRuntimeInputs(t, home)
+	s := store.DefaultSettings()
+	s.TunEnabled = true
+	s.MixedPort = 12345
+	if err := store.SaveSettings(home, s); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SettingsReset(context.Background(), home); err != nil {
+		t.Fatalf("SettingsReset: %v", err)
+	}
+	got, err := store.LoadSettings(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.TunEnabled {
+		t.Fatal("settings reset must preserve TunEnabled (owned by tun on/off orchestration)")
+	}
+	if got.MixedPort != store.DefaultMixedPort {
+		t.Fatalf("mixed_port = %d, want default %d", got.MixedPort, store.DefaultMixedPort)
+	}
+}
+
 // TestSettingsResetRestoresDefaults 恢复默认值走同一写编排（含定制 mixed_port 的落盘联动）。
 func TestSettingsResetRestoresDefaults(t *testing.T) {
 	home := paths.Home(stubSocketDir(t))
