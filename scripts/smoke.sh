@@ -372,7 +372,15 @@ snapshot_sysproxy > "$WORK/sysproxy-before.txt"
 START_LOG3="$WORK/start3.log"
 start_bg "$START_LOG3"
 grep -q "sysproxy=true" "$START_LOG3" || fail "stage 3 start did not apply sysproxy"
-"$TW" status | grep -q "applied" || fail "status does not show sysproxy applied"
+# E3（批⑪）：改用 status --json 精确断言——`status` 文本里 "not applied" 含子串
+# "applied"，grep 会假绿（status.go:55 的取值表）；与 STAGE 4 的 python3 断言同款风格
+"$TW" status --json > "$WORK/status3.json"
+python3 - "$WORK/status3.json" <<'EOF' || fail "status does not show sysproxy applied"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["sys_proxy"]["applied"] is True, d["sys_proxy"]
+assert d["sys_proxy"]["services"] > 0, d["sys_proxy"]
+EOF
 kill -TERM "$START_PID"
 WAITED=0
 while kill -0 "$START_PID" 2>/dev/null && ((WAITED < 100)); do
