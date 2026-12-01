@@ -108,3 +108,85 @@ import Testing
         return Calendar.current.date(from: components)!
     }
 }
+
+/// batch10 §2.11（T16）：attach 值比较幂等矩阵。
+/// 断言面 = webSocket task 重建计数（URLSessionWebSocketTask 不走 URLProtocol，
+/// StubURLProtocol 拦不到 WS——经 GatewayClient 构造缝注入计数工厂，batch10 §2.11）。
+/// session 指向 127.0.0.1 保留端口（连接立即 ECONNREFUSED）：无真实网关、无外网。
+@Suite @MainActor struct TrafficStoreAttachTests {
+    /// task 构造计数容器：计数仅在 MainActor 读写（TrafficStore.connect 与本套件
+    /// 同一 actor），@unchecked Sendable 为闭包捕获合规所需。
+    private final class TaskCounter: @unchecked Sendable {
+        private(set) var count = 0
+        let session = URLSession(configuration: .ephemeral)
+
+        func make(_ request: URLRequest) -> URLSessionWebSocketTask {
+            count += 1
+            return session.webSocketTask(with: request)
+        }
+    }
+
+    /// 计数缝客户端：同 panelURL 恒同身份串（端口区分身份；token 固定）。
+    private func makeClient(port: Int, counter: TaskCounter) -> GatewayClient {
+        GatewayClient(panelURL: "http://127.0.0.1:\(port)/ui/tok/",
+                      session: counter.session,
+                      makeWebSocketTask: { counter.make($0) })!
+    }
+
+    @Test func sameIdentityNewInstancesDoNotRebuild() {
+        // 同端口新实例×N → 重建 0 次：PanelModel.refresh 每 5s 新建 GatewayClient
+        // （F14），旧实现每次刷新拆建 /traffic WS
+        let counter = TaskCounter()
+        let store = TrafficStore(defaults: nil)
+        store.attach(gateway: makeClient(port: 1, counter: counter))
+        for _ in 0..<4 {
+            store.attach(gateway: makeClient(port: 1, counter: counter))
+        }
+        #expect(counter.count == 1) // 旧实现红：count == 5
+        store.stop()
+    }
+
+    @Test func portChangeRebuildsExactlyOnce() {
+        // 端口（身份）变化 → 拆建恰 1 次（契约锚：变化必须换流，也不能双拆）
+        let counter = TaskCounter()
+        let store = TrafficStore(defaults: nil)
+        store.attach(gateway: makeClient(port: 1, counter: counter))
+        store.attach(gateway: makeClient(port: 2, counter: counter))
+        #expect(counter.count == 2)
+        store.stop()
+    }
+
+    @Test func backoffWaitAttachDoesNotRebuildOrResetBackoff() async throws {
+        // 断连+退避等待中 attach×N → 重建 0 次且 backoff 不重置（网关宕机期 popover
+        // 频繁开合不得击穿退避；旧实现每次 attach 重置 backoff=1 并拆建）。
+        // 时窗：回环拒绝毫秒级进入退避；重连在 2s 后触发（会重置 backoff——既有
+        // receiveLoop 行为，非本批面），断言在窗口内完成。
+        let counter = TaskCounter()
+        let store = TrafficStore(defaults: nil)
+        store.attach(gateway: makeClient(port: 1, counter: counter))
+        for _ in 0..<200 {
+            if store.backoff > 1 { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        #expect(store.backoff == 2) // 已进退避等待（1→2）
+        let buildsBefore = counter.count
+        for _ in 0..<3 {
+            store.attach(gateway: makeClient(port: 1, counter: counter))
+        }
+        #expect(counter.count == buildsBefore) // 退避等待中不拆建（旧实现红：+3）
+        #expect(store.backoff == 2)            // 退避不被 attach 重置（旧实现红：=1）
+        store.stop()
+    }
+
+    @Test func stopThenSameIdentityAttachRevivesExactlyOnce() {
+        // stop 后同身份 attach → 重建恰 1 次（流量复活；v1.3 消歧锁点：防
+        // 「无论连接态」字面实现把流量流永久打死）
+        let counter = TaskCounter()
+        let store = TrafficStore(defaults: nil)
+        store.attach(gateway: makeClient(port: 1, counter: counter))
+        store.stop()
+        store.attach(gateway: makeClient(port: 1, counter: counter))
+        #expect(counter.count == 2)
+        store.stop()
+    }
+}

@@ -33,6 +33,10 @@ final class TrafficStore: ObservableObject {
     @Published private(set) var connected = false
 
     private var gateway: GatewayClient?
+    /// 活跃流标记（batch10 §2.11 幂等判据）：attach 建流置 true、stop() 置 false。
+    /// true 覆盖三态——存活 / 已死（receiveLoop 已退出）/ 退避等待中（reconnectTask
+    /// 挂起）；false=stop 态或无网关，同身份 attach 必须重建（流量复活）。
+    private var flowActive = false
     private var receiveLoopTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var webSocket: URLSessionWebSocketTask?
@@ -58,12 +62,22 @@ final class TrafficStore: ObservableObject {
     // MARK: 生命周期
 
     /// 网关变化（刷新周期内降级/恢复）：恢复 → 启动 WS；降级 → 断流 + 衰减归零。
+    /// 值比较幂等（batch10 §2.11 / F14）：PanelModel.refresh 每次新建 GatewayClient
+    /// 实例（对象判等恒假），按网关身份串（baseURL+token）比较——身份未变且非
+    /// stop 态（flowActive 覆盖存活/已死/退避等待中三态）→ 仅换新实例引用，
+    /// 不拆建 /traffic WS；身份变化才拆建（backoff=1 重置仅随拆建发生——网关
+    /// 宕机期 popover 频繁开合不得击穿退避）。
     func attach(gateway: GatewayClient?) {
-        self.gateway = gateway
+        if gateway?.identity == self.gateway?.identity, flowActive {
+            self.gateway = gateway // 新实例同身份：换引用，连接面（含退避）原样保留
+            return
+        }
+        flowActive = gateway != nil
         receiveLoopTask?.cancel()
         reconnectTask?.cancel()
         webSocket?.cancel(with: .normalClosure, reason: nil)
         connected = false
+        self.gateway = gateway
         guard gateway != nil else {
             startDecay()
             return
@@ -74,6 +88,7 @@ final class TrafficStore: ObservableObject {
 
     /// 主动断流（popover 关闭仍保持：壳常驻期间速率持续；仅壳退出时 deinit 取消）。
     func stop() {
+        flowActive = false // stop 态：之后的同身份 attach 必须能重建（流量复活，T16）
         receiveLoopTask?.cancel()
         reconnectTask?.cancel()
         webSocket?.cancel(with: .normalClosure, reason: nil)

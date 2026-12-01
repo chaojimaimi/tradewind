@@ -10,10 +10,17 @@ struct GatewayClient {
     let token: String
     /// 会话可注入（URLProtocol stub 单测；生产用 .shared）
     let session: URLSession
+    /// WS 任务构造缝（batch10 c14 重建计数断言面；生产默认 = session.webSocketTask，
+    /// ConnectionsStore.socketFactory 同款 optional-init-param 先例）。WHY 缝而非
+    /// StubURLProtocol：URLSessionWebSocketTask 不经 URLProtocol 加载系统，拦不到
+    /// ——重建次数只能数 task 构造点。测试注入计数闭包，生产行为零变化。
+    typealias WebSocketTaskFactory = (URLRequest) -> URLSessionWebSocketTask
+    let makeWebSocketTask: WebSocketTaskFactory
 
     /// 从 panel_url 解析：http://127.0.0.1:<port>/ui/<token>/ → (baseURL, token)。
     /// 形状不符（降级态空串等）返回 nil——调用方按"面板数据不可用"处理。
-    init?(panelURL: String, session: URLSession = .shared) {
+    init?(panelURL: String, session: URLSession = .shared,
+          makeWebSocketTask: WebSocketTaskFactory? = nil) {
         guard let url = URL(string: panelURL),
               let host = url.host,
               let port = url.port,
@@ -30,6 +37,14 @@ struct GatewayClient {
         baseURL = base
         token = segments[1]
         self.session = session
+        self.makeWebSocketTask = makeWebSocketTask ?? { session.webSocketTask(with: $0) }
+    }
+
+    /// 网关身份串（batch10 c14 值比较幂等判据）：baseURL+token——PanelModel.refresh
+    /// 每次新建实例（F14），对象判等恒假，attach 以此判定「同一网关」。
+    /// 含 token：仅内存比对用，绝不落日志/落盘（凭据不外泄纪律）。
+    var identity: String {
+        baseURL.absoluteString + "#" + token
     }
 
     /// 构造经网关的 GET 请求（纯函数，单测断言 Cookie 头注入）。
@@ -66,7 +81,7 @@ struct GatewayClient {
     func webSocketTask(path: String) -> URLSessionWebSocketTask {
         var request = URLRequest(url: baseURL.appendingPathComponent(path))
         request.setValue("\(Self.cookieName)=\(token)", forHTTPHeaderField: "Cookie")
-        return session.webSocketTask(with: request)
+        return makeWebSocketTask(request)
     }
 }
 
