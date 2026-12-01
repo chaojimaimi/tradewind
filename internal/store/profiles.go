@@ -52,6 +52,13 @@ type ProfileItem struct {
 	UpdateInterval  int              `yaml:"update_interval,omitempty" json:"update_interval,omitempty"`
 	Selected        []ProxySelection `yaml:"selected,omitempty" json:"selected,omitempty"`
 
+	// LastError/LastErrorAt 是最近一次自动更新失败的精简脱敏原因与时间（批⑩ P2-11：
+	// 调度失败此前只 fmt.Printf，无任何 UI 面；写入经 sanitizeUpdateError 脱敏——
+	// 不含 URL/token/内部路径，≤200 字节，R11）。可再生数据——成功轮清除，故
+	// omitempty；手动更新的失败走 CLI toast 不落盘，成功也清。
+	LastError   string `yaml:"last_error,omitempty" json:"last_error,omitempty"`
+	LastErrorAt int64  `yaml:"last_error_at,omitempty" json:"last_error_at,omitempty"`
+
 	Extra ExtraInfo `yaml:"extra" json:"extra"`
 }
 

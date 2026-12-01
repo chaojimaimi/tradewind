@@ -94,6 +94,9 @@ func dueForUpdate(item store.ProfileItem, now time.Time) bool {
 // update_via_proxy 开启且内核可达 → 先经自身代理（127.0.0.1:mixed）拉取；
 // 失败回退直连重试一次（内核在跑但隧道坏的实战场景）；两层失败才返回错误。
 // 未运行/未开启 → 直连。
+// 读入上限（批⑩ P2-12）：两条路径都经 subscription.Fetch，其内部已有 16MiB 的
+// io.LimitReader（fetch.go maxSubSize，低于 Validate 的 32MiB 闸门与 33MiB 读入
+// 档）——读入闸门已前置，无需重复包一层。
 func fetchForUpdate(ctx context.Context, home paths.Home, settings store.Settings, rawURL string) (subscription.Result, error) {
 	if settings.UpdateViaProxyEnabled() && CoreReachable(home) {
 		client, err := proxyClient(settings.MixedPort)
@@ -143,6 +146,8 @@ func updateOne(ctx context.Context, home paths.Home, settings store.Settings, it
 		return err
 	}
 	item.Updated = time.Now().Unix()
+	// 批⑩ P2-11：手动成功同样清除（手动失败走 CLI 错误→壳 toast，不落 LastError）
+	item.LastError, item.LastErrorAt = "", 0
 	if res.HasExtra {
 		item.Extra = store.ExtraInfo{
 			Upload: res.Extra.Upload, Download: res.Extra.Download,

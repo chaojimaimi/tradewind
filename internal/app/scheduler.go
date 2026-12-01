@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -91,8 +92,14 @@ func autoUpdateRound(ctx context.Context, home paths.Home) error {
 		didChange, err := autoUpdateItem(ctx, home, settings, item)
 		if err != nil {
 			fmt.Printf("scheduler: update %s (%s): %v\n", item.UID, item.Name, err)
+			// 批⑩ P2-11（F10）：调度失败此前零 UI 面——精简脱敏原因落 LastError
+			// （fetch/Validate/预检任一，含批⑨预检拒绝分支），经 subs list --json 带出
+			item.LastError = sanitizeUpdateError(err, home, item.URL)
+			item.LastErrorAt = time.Now().Unix()
 			continue
 		}
+		// 成功轮清除（可再生数据；上次失败后恢复即净面）
+		item.LastError, item.LastErrorAt = "", 0
 		if didChange {
 			changed++
 			fmt.Printf("scheduler: %s (%s) content changed\n", item.UID, item.Name)
@@ -148,6 +155,32 @@ func dueForUpdateCheck(st *store.State, now time.Time) bool {
 		return true
 	}
 	return now.Unix()-st.Updates.CheckedAt >= int64(updateCheckInterval/time.Second)
+}
+
+// maxLastErrorMessageBytes 是 LastError 落盘文案的字节上限（≤200，脱敏后截断——R11）。
+const maxLastErrorMessageBytes = 200
+
+// sanitizeUpdateError 把自动更新失败原因压成可落盘的精简脱敏文案（批⑩ P2-11，R11）：
+// 替换订阅 URL（含宿主/路径与查询串 token——fetch 错误内嵌的是 sanitizeURL 打码后的
+// 形态 host?***，一并替换）与数据目录内部路径，超长截断到 200 字节。
+func sanitizeUpdateError(err error, home paths.Home, rawURL string) string {
+	s := err.Error()
+	if rawURL != "" {
+		base := rawURL
+		if i := strings.IndexByte(rawURL, '?'); i >= 0 {
+			base = rawURL[:i]
+		}
+		s = strings.ReplaceAll(s, base+"?***", "[url]")
+		s = strings.ReplaceAll(s, rawURL, "[url]")
+		s = strings.ReplaceAll(s, base, "[url]")
+	}
+	if home != "" {
+		s = strings.ReplaceAll(s, home.String(), "[home]")
+	}
+	if len(s) > maxLastErrorMessageBytes {
+		s = s[:maxLastErrorMessageBytes]
+	}
+	return s
 }
 
 // autoUpdateItem 拉取单个到期订阅：内容 sha256 变更检测。

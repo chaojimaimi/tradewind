@@ -61,6 +61,11 @@ type ProfileJSON struct {
 	// 勿据旧注释改 tag）
 	AllowAutoUpdate *bool `json:"allow_auto_update,omitempty"`
 	UpdateInterval  int   `json:"update_interval,omitempty"`
+	// LastError/LastErrorAt 最近一次自动更新失败的精简脱敏原因/时间（批⑩ P2-11）。
+	// 显式字段表不会自然带出（F10），补列于此；JSON 键名钉死 last_error/last_error_at
+	// ——壳侧（SubscriptionsPane 订阅卡）已按此解码，勿改名。
+	LastError   string `json:"last_error,omitempty"`
+	LastErrorAt int64  `json:"last_error_at,omitempty"`
 }
 
 // listReport 把索引转为 JSON 行集（纯函数，便于单测断言字段）。
@@ -77,6 +82,8 @@ func listReport(idx store.Index) []ProfileJSON {
 			Extra:           item.Extra,
 			AllowAutoUpdate: item.AllowAutoUpdate,
 			UpdateInterval:  item.UpdateInterval,
+			LastError:       item.LastError,
+			LastErrorAt:     item.LastErrorAt,
 		})
 	}
 	return out
