@@ -16,6 +16,24 @@ import (
 // reloadProbeTimeout 是 add/update 探测内核是否在跑的单次请求超时。
 const reloadProbeTimeout = 2 * time.Second
 
+// putConfigsTimeout 是 reloadIfRunning 热重载 PUT 的预算（20s，与 internal/core/api.go
+// 的同名常量同值——core 侧未导出，此处镜像，两处改动须同步）。
+// WHY 20s（批⑩ P2-10，F9）：旧值误用 2s 的 reloadProbeTimeout（探测档）——大配置
+// 热重载 2s 必超时 → 不必要的降级重启（内核回收+重启）。reloadProbeTimeout 保留给
+// 全部探测点（sockpath.go、reload.go 就绪轮询、selfupdate.go）。
+const putConfigsTimeout = 20 * time.Second
+
+// reloadCoreClient 是 reloadIfRunning 对内核客户端的最小接口面（仅 PutConfigs）。
+type reloadCoreClient interface {
+	PutConfigs(ctx context.Context, configPath string) error
+}
+
+// reloadNewClient 是 reloadIfRunning 的客户端构造缝（默认生产实现；测试注入记录
+// deadline 的桩客户端断言 PUT 预算——批⑩ T12）。
+var reloadNewClient = func(sockPath, secret string) reloadCoreClient {
+	return core.NewClient(sockPath, secret)
+}
+
 // degradeWaitTimeout 降级重启后等待新内核就绪的窗口（覆盖 start 进程的 1s 首次退避）。
 const degradeWaitTimeout = 15 * time.Second
 
@@ -75,8 +93,8 @@ func reloadIfRunning(ctx context.Context, home paths.Home, progress io.Writer, s
 			return err
 		}
 	}
-	client := core.NewClient(home.SockFile(), secret)
-	reloadCtx, cancel := context.WithTimeout(ctx, reloadProbeTimeout)
+	client := reloadNewClient(home.SockFile(), secret)
+	reloadCtx, cancel := context.WithTimeout(ctx, putConfigsTimeout)
 	err = client.PutConfigs(reloadCtx, home.RuntimeFile())
 	cancel()
 	if err == nil {
