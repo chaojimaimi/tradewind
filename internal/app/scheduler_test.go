@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -152,6 +153,69 @@ func TestAutoUpdateRoundRefreshesUpdatedAndReloadsOnChange(t *testing.T) {
 	}
 	if len(reloads) != 1 {
 		t.Fatalf("unchanged content must not hot reload; reloads = %v", reloads)
+	}
+}
+
+// TestAutoUpdateRoundPrecheckRejectsKernelInvalidBody P1-1（批⑨ §2.1 T1）：
+// autoUpdateItem 在订阅校验通过后、落盘前过内核语义预检（同 updateOne 先例，收口
+// 自动更新通道的 -t 绕过窗口）。拒绝=旧订阅文件原样、零 reload；但仍刷新 Updated
+// ——拉取已成功，不刷新会因 now-updated ≥ interval 持续为真变成每 tick 端点轰击
+// （§2.1 决策 2）；Extra 不动。预检恢复通过后同一到期条目正常换血 + 恰一次热重载。
+func TestAutoUpdateRoundPrecheckRejectsKernelInvalidBody(t *testing.T) {
+	var hits int
+	bodyA := "proxies:\n  - name: n1\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\n"
+	srv := subServer(t, &hits, bodyA)
+	defer srv.Close()
+
+	var reloads []string
+	home, cleanup := stubFullCore(t, &reloads)
+	defer cleanup()
+	fakeCoreBinary(t, home)
+	calls := withMihomoCheckStub(t, true)
+	stale := time.Now().Add(-48 * time.Hour).Unix()
+	seeded := seedRemoteProfile(t, home, srv.URL, stale)
+
+	// 第一轮：预检拒绝 → 单条失败只记日志，round 返回 nil（后台尽力而为面）
+	if err := autoUpdateRound(context.Background(), home); err != nil {
+		t.Fatalf("round1 (rejected item must not fail the round): %v", err)
+	}
+	got, err := os.ReadFile(home.ProfileFile(seeded.File))
+	if err != nil || string(got) != "proxies: []\n" {
+		t.Fatalf("profile after rejected precheck = %q, err = %v; want old content intact", got, err)
+	}
+	if len(reloads) != 0 {
+		t.Fatalf("rejected update must not hot reload; reloads = %v", reloads)
+	}
+	idx, err := store.LoadIndex(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idx.Items[0].Updated == stale {
+		t.Fatal("rejected precheck must still refresh Updated (fetch succeeded; anti-thrash §2.1)")
+	}
+	if idx.Items[0].Extra != seeded.Extra {
+		t.Fatalf("Extra must stay untouched on rejection; got %+v", idx.Items[0].Extra)
+	}
+	if len(*calls) == 0 {
+		t.Fatal("precheck must run mihomo -t (binary present)")
+	}
+
+	// 第二轮：按 scheduler_test.go 既有先例把 Updated 重置为到期再跑，
+	// 预检恢复通过 → 文件换血 + 恰一次 PUT
+	idx.Items[0].Updated = stale
+	if err := store.SaveIndex(home, idx); err != nil {
+		t.Fatal(err)
+	}
+	withMihomoCheckStub(t, false)
+	if err := autoUpdateRound(context.Background(), home); err != nil {
+		t.Fatalf("round2: %v", err)
+	}
+	got, err = os.ReadFile(home.ProfileFile(seeded.File))
+	if err != nil || string(got) != bodyA {
+		t.Fatalf("profile after passing precheck = %q, err = %v; want new body", got, err)
+	}
+	if len(reloads) != 1 || reloads[0] != http.MethodPut {
+		t.Fatalf("content changed → exactly one PUT expected; got %v", reloads)
 	}
 }
 

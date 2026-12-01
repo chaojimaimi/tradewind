@@ -22,6 +22,9 @@ type AddSource struct {
 
 // Add 导入订阅（含校验），写入 profiles/<uid>.yaml 并成为 current。
 // URL 拉取失败或校验不过 → 不落盘、返回错误（M0-plan §4）。
+// 订阅校验通过后、落盘前过内核语义预检（批⑨ P1-1，同 Use/update 先例收口 -t
+// 绕过窗口）：新内容与增强层合成后过不了 mihomo -t → 显式报错不落盘、索引
+// 零变化（新 uid 无增强层无妨，全局层照常参与合成——校验的正是导入后生效的东西）。
 // mutation.lock 覆盖 fetch→SaveIndex→Synthesize→PUT 全程（M2-plan §2.2）。
 func Add(ctx context.Context, home paths.Home, src AddSource) error {
 	if (src.URL == "") == (src.FilePath == "") {
@@ -42,6 +45,9 @@ func Add(ctx context.Context, home paths.Home, src AddSource) error {
 	uid, err := store.NewUID()
 	if err != nil {
 		return err
+	}
+	if err := precheckCandidateBytes(home, uid, body); err != nil {
+		return err // 预检拒绝零落盘（profiles/索引/current 均不变）
 	}
 	item := store.ProfileItem{
 		UID:     uid,

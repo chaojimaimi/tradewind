@@ -134,6 +134,10 @@ func dueForUpdateCheck(st *store.State, now time.Time) bool {
 }
 
 // autoUpdateItem 拉取单个到期订阅：内容 sha256 变更检测。
+// 订阅校验通过后、落盘前过内核语义预检（批⑨ P1-1，同 updateOne 先例收口 -t 绕过
+// 窗口）：合成候选过不了 mihomo -t → 不落盘不 reload（旧订阅文件原样），但仍刷新
+// Updated——拉取已成功，不刷新会因 now-updated ≥ interval 持续为真变成每 tick
+// 端点轰击（§2.1 决策 2），用户可 `tradewind update` 立即重试。
 // 返回内容是否变更。成功拉取（无论变更与否）都刷新 Updated——否则
 // now-updated ≥ interval 持续为真，端点轰击从另一扇门回来（M2-plan §2.2 v1.2）。
 func autoUpdateItem(ctx context.Context, home paths.Home, settings store.Settings, item *store.ProfileItem) (bool, error) {
@@ -143,6 +147,10 @@ func autoUpdateItem(ctx context.Context, home paths.Home, settings store.Setting
 		return false, err
 	}
 	if err := subscription.Validate(res.Body); err != nil {
+		return false, err
+	}
+	if err := precheckCandidateBytes(home, item.UID, res.Body); err != nil {
+		item.Updated = time.Now().Unix() // 拒绝仍刷新：防坏内容变成每 tick 重拉（§2.1 决策 2）
 		return false, err
 	}
 	if err := store.SaveProfileFile(home, item.File, res.Body); err != nil {
