@@ -161,6 +161,15 @@ func postHandshake(ctx context.Context, home paths.Home, mgr *core.Manager, tunP
 	// last_form 随同一次 SaveState 落盘（批⑥b §4.8）——跨形态接力的判定键。放顶层
 	// 不放 core：markStopped 整体重建 core 会清掉它；顶层跨停机、跨重启都在。
 	st.LastForm = formName(settings.TunEnabled)
+	// gateway_port 运行时簿记（批⑨ P1-2）：记本会话实际在监听的端口，panelURL 空
+	// = startGateway 三态降级之一（run.go :83 已在此之前）→ 记 0。WHY：settings
+	// 的 gateway_port 改后要重启才生效，watcher/PAC 重放/面板入口必须用仍在监听
+	// 的端口（gatewayPortFor/runningGatewayPort），不能读「下次才生效」的配置值
+	gwPort := settings.GatewayPort
+	if panelURL == "" {
+		gwPort = 0
+	}
+	st.GatewayPort = gwPort
 	if !opts.ApplySysProxy {
 		st.SysProxy.Applied = false
 	}

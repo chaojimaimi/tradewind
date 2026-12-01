@@ -85,6 +85,8 @@ func uiDirReady(home paths.Home) bool {
 // PanelEntryURL 前置校验并返回凭据入口 URL（`panel` 与 `panel --url` 共用）。
 // 网关降级场景（panel_enabled=false / ui 缺失 / 未运行）明确 fatal（M1-plan §5.2）。
 // WHY ensure：网关可达时 token 必已存在，正常走只读路径；异常缺失时补齐以自愈。
+// 入口端口用运行端口（批⑨ P1-2 runningGatewayPort）：改 gateway_port 未重启期间
+// 仍在监听的是旧端口，给新端口 URL = 死链。
 func PanelEntryURL(home paths.Home) (string, error) {
 	settings, err := store.LoadSettings(home)
 	if err != nil {
@@ -96,7 +98,8 @@ func PanelEntryURL(home paths.Home) (string, error) {
 	if !uiDirReady(home) {
 		return "", fmt.Errorf("app: panel ui missing at %s (install metacubexd dist there)", home.UIDir())
 	}
-	if !gatewayReachable(settings.GatewayPort) {
+	gwPort := runningGatewayPort(home, settings)
+	if !gatewayReachable(gwPort) {
 		return "", errors.New("app: panel gateway not reachable; run `tradewind start` first")
 	}
 	token := panel.ReadPanelToken(home)
@@ -111,7 +114,7 @@ func PanelEntryURL(home paths.Home) (string, error) {
 	// 零请求而 Safari 已持有旧 index 文档（冻结的白屏坏页被原样端出）。nonce 使每次
 	// "网页面板"点击都是全新 URL，强制真实网络导航。服务端 302 语义不受影响
 	// （isTokenEntry 只消费 Path）；nonce 非凭据，token 语义不变。
-	return fmt.Sprintf("http://127.0.0.1:%d/ui/%s/?nonce=%d", settings.GatewayPort, token, time.Now().UnixNano()), nil
+	return fmt.Sprintf("http://127.0.0.1:%d/ui/%s/?nonce=%d", gwPort, token, time.Now().UnixNano()), nil
 }
 
 // Panel 编排 `tradewind panel`：前置校验 → 打印凭据入口 URL → open 打开浏览器。
@@ -147,4 +150,23 @@ var gatewayReachable = func(port int) bool {
 	}
 	conn.Close()
 	return true
+}
+
+// gatewayPortFor 按已加载的 state 取「当前会话实际监听的网关端口」（批⑨ P1-2）：
+// state 有记录用记录；0（刚 cleanup 的启动期 / 旧守护写的 state / 未运行 / 单元夹具）
+// 回退 settings.gateway_port——与批⑨前逐位一致。
+func gatewayPortFor(st store.State, settings store.Settings) int {
+	if st.GatewayPort > 0 {
+		return st.GatewayPort
+	}
+	return settings.GatewayPort
+}
+
+// runningGatewayPort 同 gatewayPortFor，供未持有 state 的调用点（自行 LoadState）。
+func runningGatewayPort(home paths.Home, settings store.Settings) int {
+	st, err := store.LoadState(home)
+	if err != nil {
+		return settings.GatewayPort
+	}
+	return gatewayPortFor(st, settings)
 }

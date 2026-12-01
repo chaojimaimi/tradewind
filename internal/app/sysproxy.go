@@ -109,13 +109,16 @@ func sysProxyOffWith(home paths.Home, runner sysproxy.Runner) error {
 // （原 lifecycle.applySysProxy 的可注入形态；写入失败立即回滚备份。）
 // PAC 形态前置 gatewayReachable 守卫：不可达返回 errPACGatewayUnreachable 哨兵，
 // 不写系统代理（手工形态无此守卫——127.0.0.1:mixed_port 由内核可达性保证）。
+// 守卫与 PAC URL 都用运行端口（批⑨ P1-2）：守卫用 runningGatewayPort（此刻尚未
+// 读 state）；URL 处 st 已在手，用 gatewayPortFor——改 gateway_port 未重启期间
+// 仍在监听的是旧端口。
 func applySysProxyRunner(home paths.Home, port int, runner sysproxy.Runner, form string) ([]store.ServiceBackup, error) {
 	settings, err := store.LoadSettings(home)
 	if err != nil {
 		return nil, err
 	}
 	bypass := sysproxy.EffectiveBypass(settings.BypassDomains)
-	if form == sysproxy.FormPAC && !gatewayReachable(settings.GatewayPort) {
+	if form == sysproxy.FormPAC && !gatewayReachable(runningGatewayPort(home, settings)) {
 		return nil, errPACGatewayUnreachable
 	}
 	svcs, err := sysproxy.ActiveServices(runner)
@@ -139,7 +142,7 @@ func applySysProxyRunner(home paths.Home, port int, runner sysproxy.Runner, form
 	}
 	var applyErr error
 	if form == sysproxy.FormPAC {
-		pacURL := fmt.Sprintf("http://127.0.0.1:%d/pac", settings.GatewayPort)
+		pacURL := fmt.Sprintf("http://127.0.0.1:%d/pac", gatewayPortFor(st, settings))
 		applyErr = sysproxy.ApplyPAC(runner, svcs, pacURL, bypass)
 	} else {
 		applyErr = sysproxy.Apply(runner, svcs, "127.0.0.1", port, bypass)

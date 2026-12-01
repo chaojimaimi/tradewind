@@ -164,7 +164,9 @@ func (w *watcher) detect(st store.State, settings store.Settings, form string) (
 			if err != nil {
 				return false, err
 			}
-			wantURL := fmt.Sprintf("http://127.0.0.1:%d/pac", settings.GatewayPort)
+			// 期望 URL 钉运行端口（批⑨ P1-2 gatewayPortFor）：改 gateway_port 未重启
+			// 期间系统 PAC 指旧端口 = 干净态，按 settings 新值判会误报劫持
+			wantURL := fmt.Sprintf("http://127.0.0.1:%d/pac", gatewayPortFor(st, settings))
 			if url != wantURL || !enabled {
 				return true, nil
 			}
@@ -213,7 +215,9 @@ func (w *watcher) restore(st store.State, settings store.Settings, form string) 
 	bypass := sysproxy.EffectiveBypass(settings.BypassDomains)
 	var applyErr error
 	if form == sysproxy.FormPAC {
-		pacURL := fmt.Sprintf("http://127.0.0.1:%d/pac", settings.GatewayPort)
+		// 重放写运行端口（批⑨ P1-2 gatewayPortFor）：恢复必须写回仍在监听的地址，
+		// 写待生效的新端口 = 指向无人监听端口
+		pacURL := fmt.Sprintf("http://127.0.0.1:%d/pac", gatewayPortFor(st, settings))
 		applyErr = sysproxy.ApplyPAC(w.runner, svcs, pacURL, bypass)
 	} else {
 		applyErr = sysproxy.Apply(w.runner, svcs, "127.0.0.1", settings.MixedPort, bypass)

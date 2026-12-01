@@ -170,6 +170,8 @@ func applySettingsMutationWith(ctx context.Context, home paths.Home, mutate func
 // 这里直接按会话 Form（SysProxyState.Form）重放对应形态写入并保留既有备份态
 // （备份仍指向用户原始网络配置，还原语义不变）；bypass 用 settings 生效值。
 // 仅 mixed_port 变更触发——gateway_port 是 skipKernelReload 键不重放（批④ §3.2）。
+// PAC URL 用运行端口（批⑨ P1-2 gatewayPortFor）：改 gateway_port 未重启期间仍在
+// 监听的是旧端口，重放到新端口 = 指向无人监听地址。
 // 失败显式报错不静默（系统代理仍指旧端口属用户可感知故障），不做自动回滚
 // （回滚到旧端口同样指向已死端口，无意义）。
 func retargetSysProxy(home paths.Home, port int, runner sysproxy.Runner) error {
@@ -193,7 +195,7 @@ func retargetSysProxy(home paths.Home, port int, runner sysproxy.Runner) error {
 	}
 	form := st.SysProxy.Form
 	if form == sysproxy.FormPAC {
-		pacURL := fmt.Sprintf("http://127.0.0.1:%d/pac", settings.GatewayPort)
+		pacURL := fmt.Sprintf("http://127.0.0.1:%d/pac", gatewayPortFor(st, settings))
 		err = sysproxy.ApplyPAC(runner, svcs, pacURL, sysproxy.EffectiveBypass(settings.BypassDomains))
 	} else {
 		err = sysproxy.Apply(runner, svcs, "127.0.0.1", port, sysproxy.EffectiveBypass(settings.BypassDomains))
@@ -222,9 +224,10 @@ func gatewayPortChangeWarning(home paths.Home, settings store.Settings, before i
 // switchSysProxyFormIfNeeded pac_mode 翻转时的形态重放判定（批④ §3.3）：
 // 仅 sysproxy applied 时重放（retarget 同款）；未 applied = 预配置（内核未运行允许，
 // 下次 start 生效），写侧不探测网关。
-// 守卫探测条件（批④ §3.1）：仅当变更将立即生效（applied）时探测 gatewayReachable；
-// 新形态 PAC 且网关不可达 → 跳过重放 + 显著警告（设置已落盘，网关可用后
-// 重启 Tradewind 或手动开关一次系统代理收敛）。
+// 守卫探测条件（批④ §3.1）：仅当变更将立即生效（applied）时探测 gatewayReachable，
+// 端口用运行端口（批⑨ P1-2 gatewayPortFor——改端口未重启期间 PAC 指旧端口属干净态，
+// 探新端口会误判网关降级）；新形态 PAC 且网关不可达 → 跳过重放 + 显著警告（设置已
+// 落盘，网关可用后重启 Tradewind 或手动开关一次系统代理收敛）。
 func switchSysProxyFormIfNeeded(home paths.Home, runner sysproxy.Runner, settings store.Settings, pacModeBefore bool) error {
 	if settings.PacMode == pacModeBefore {
 		return nil
@@ -237,7 +240,7 @@ func switchSysProxyFormIfNeeded(home paths.Home, runner sysproxy.Runner, setting
 		return nil
 	}
 	newForm := formFromSettings(settings)
-	if newForm == sysproxy.FormPAC && !gatewayReachable(settings.GatewayPort) {
+	if newForm == sysproxy.FormPAC && !gatewayReachable(gatewayPortFor(st, settings)) {
 		fmt.Println("warning: PAC 未生效（面板网关不可达）——设置已保存；网关可用后重启 Tradewind 或手动开关一次系统代理")
 		return nil
 	}
@@ -247,6 +250,8 @@ func switchSysProxyFormIfNeeded(home paths.Home, runner sysproxy.Runner, setting
 // switchSysProxyForm 形态重放本体（崩溃安全序，批④风险表"PAC 与手工态混写"对策）：
 // 先按备份 Restore 全部（回到用户原始网络配置，含旧形态的 autoproxy 还原段）→
 // 按新 Form Apply。备份先行，中途 kill 的残留由下次启动 cleanupResidues 收敛。
+// PAC URL 用运行端口（批⑨ P1-2 gatewayPortFor）：改 gateway_port 未重启期间仍在
+// 监听的是旧端口。
 func switchSysProxyForm(home paths.Home, runner sysproxy.Runner, st store.State, settings store.Settings, newForm string) error {
 	svcs, err := sysproxy.ActiveServices(runner)
 	if err != nil {
@@ -260,7 +265,7 @@ func switchSysProxyForm(home paths.Home, runner sysproxy.Runner, st store.State,
 	}
 	bypass := sysproxy.EffectiveBypass(settings.BypassDomains)
 	if newForm == sysproxy.FormPAC {
-		pacURL := fmt.Sprintf("http://127.0.0.1:%d/pac", settings.GatewayPort)
+		pacURL := fmt.Sprintf("http://127.0.0.1:%d/pac", gatewayPortFor(st, settings))
 		err = sysproxy.ApplyPAC(runner, svcs, pacURL, bypass)
 	} else {
 		err = sysproxy.Apply(runner, svcs, "127.0.0.1", settings.MixedPort, bypass)

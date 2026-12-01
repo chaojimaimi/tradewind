@@ -154,19 +154,22 @@ func StatusReport(home paths.Home, r Report) (StatusJSON, error) {
 
 // panelURLIfReachable 网关可达时返回入口 URL（含端口与 token），否则空串。
 // WHY 静默降级：status 的职责是如实上报，panel 关闭不是 status 的错误。
+// 端口用运行端口（批⑨ P1-2 runningGatewayPort）：壳数据面在改端口未重启期间
+// 仍要拿「实际在监听」的旧端口，新端口要等重启后 postHandshake 记入 state。
 func panelURLIfReachable(home paths.Home) string {
 	settings, err := store.LoadSettings(home)
 	if err != nil || !settings.PanelEnabled || !uiDirReady(home) {
 		return ""
 	}
-	if !gatewayReachable(settings.GatewayPort) {
+	gwPort := runningGatewayPort(home, settings)
+	if !gatewayReachable(gwPort) {
 		return ""
 	}
 	token := panel.ReadPanelToken(home)
 	if token == "" {
 		return ""
 	}
-	return fmt.Sprintf("http://127.0.0.1:%d/ui/%s/", settings.GatewayPort, token)
+	return fmt.Sprintf("http://127.0.0.1:%d/ui/%s/", gwPort, token)
 }
 
 // MarshalStatusJSON 序列化（缩进关闭，壳按 stdout 单行 JSON 解析）。

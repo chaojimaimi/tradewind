@@ -172,7 +172,9 @@ func restoreSysProxyIfApplied(home paths.Home) error {
 	return nil
 }
 
-// markStopped 写回 desired=stopped、applied=false（保留 generation——代际单调递增不重置）。
+// markStopped 写回 desired=stopped、applied=false、gateway_port=0（保留 generation
+// ——代际单调递增不重置）。gateway_port 清零（批⑨ P1-2）：网关只随守护生命周期
+// 起落，停机即无监听端口。
 func markStopped(home paths.Home) error {
 	st, err := store.LoadState(home)
 	if err != nil {
@@ -180,6 +182,7 @@ func markStopped(home paths.Home) error {
 	}
 	st.Core = store.CoreState{Desired: store.DesiredStopped, PID: 0, Generation: st.Core.Generation}
 	st.SysProxy.Applied = false
+	st.GatewayPort = 0
 	return store.SaveState(home, st)
 }
 
@@ -220,6 +223,13 @@ func cleanupResidues(home paths.Home) error {
 	if st.Core.Desired != store.DesiredStopped {
 		st.Core.Desired = store.DesiredStopped
 	}
+	// gateway_port 残留清零（批⑨ P1-2 评审 P1）：postHandshake 内 applySysProxy 先于
+	// GatewayPort 落盘，此刻读到的还是上一会话的记录——上一会话崩溃（markStopped
+	// 未跑）× 期间改端口，残留旧死端口会让本次 start 的 PAC 被误判网关降级
+	// （errPACGatewayUnreachable）。cleanupResidues 每次启动必经、先于 startGateway、
+	// 末尾无条件 SaveState：清零后 applySysProxy 回退到的 settings 端口恰是 startGateway
+	// 刚绑定的端口，postHandshake 随后写入真值。
+	st.GatewayPort = 0
 	return store.SaveState(home, st)
 }
 

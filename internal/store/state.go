@@ -99,6 +99,11 @@ type State struct {
 	// WHY 放顶层而不放进 core 对象：markStopped 会整体重建 core，放进去会被清掉；
 	// 放顶层则跨停机、跨重启都在。旧文件无此键 = 空 = 首次启动。
 	LastForm string `json:"last_form,omitempty"`
+	// GatewayPort 是本会话实际在监听面板网关/PAC 的端口（批⑨ P1-2）：postHandshake 写入
+	// （网关降级=0），markStopped 清零。WHY：settings.gateway_port 改后要重启才生效，
+	// watcher/系统代理重放/面板入口必须用"仍在监听的端口"，否则会把 PAC 重放到
+	// 无人监听的新端口。
+	GatewayPort int `json:"gateway_port,omitempty"`
 	// Updates 是统一更新中心检查状态（批⑧）。指针 + omitempty：旧数据无此节
 	// 不落盘（status --json 兼容基线）；updates 属可再生数据，旧 CLI 全量重写
 	// 丢此节可自愈（下次检查重写，F22）。

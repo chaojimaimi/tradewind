@@ -97,6 +97,35 @@ func TestStateUpdatesRoundTrip(t *testing.T) {
 	}
 }
 
+// TestStateGatewayPortOmitEmpty 批⑨ P1-2：gateway_port 是「本会话实际监听端口」的
+// 运行时簿记——零值（旧守护写的 state / 未运行 / 夹具）不落盘（omitempty 兼容基线
+// 同 updates 键）；非零值往返保存。
+func TestStateGatewayPortOmitEmpty(t *testing.T) {
+	home := paths.Home(t.TempDir())
+	if err := SaveState(home, State{}); err != nil {
+		t.Fatalf("SaveState(zero): %v", err)
+	}
+	data, err := os.ReadFile(home.StateFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "gateway_port") {
+		t.Fatalf("zero gateway_port must be omitted from state.json: %s", data)
+	}
+
+	st := State{GatewayPort: 39098}
+	if err := SaveState(home, st); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+	got, err := LoadState(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.GatewayPort != 39098 {
+		t.Fatalf("gateway_port round-trip = %d, want 39098", got.GatewayPort)
+	}
+}
+
 func TestLoadStateCorrupt(t *testing.T) {
 	home := paths.Home(t.TempDir())
 	if err := os.WriteFile(home.StateFile(), []byte("{broken json"), 0o600); err != nil {
