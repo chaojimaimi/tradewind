@@ -91,28 +91,33 @@ final class StubURLProtocol: URLProtocol {
         #expect(g.currentNode == "B") // 选中标记按名匹配，排序不改变语义
     }
 
-    /// v0.4.15：策略组展示形态——常见英文名映射 demo 中文语义（icon+名）；
-    /// 未命中组保留原名+按类型配图标（多地区组不重名）
-    @Test func groupDisplayMapsDemoSemantics() {
+    /// 批⑩ U-1（v0.4.15 映射的反转）：组名恒真名 + 图标按类型——显示名与内核
+    /// API/CLI/网页面板四方一致防错；旧"中文名映射表"（Proxy→节点选择 等）整体删除
+    @Test func groupDisplayKeepsTrueNameWithTypedIcon() {
         func group(_ name: String, _ type: String) -> ProxyGroup {
             ProxyGroup(id: name, name: name, type: type, nodes: [], currentNode: nil, fixed: nil)
         }
-        #expect(group("Proxy", "Selector").display == ("🚀", "节点选择"))
-        #expect(group("Auto", "URLTest").display == ("♻️", "自动选择"))
-        #expect(group("DIRECT", "Direct").display == ("🎯", "全球直连"))
-        // 中文命名订阅直接命中表（审查 P3-5：名字表全覆盖）
+        // 名字恒真名（不再改写为中文语义名）
+        #expect(group("Proxy", "Selector").display == ("🚀", "Proxy"))
+        #expect(group("Auto", "URLTest").display == ("♻️", "Auto"))
+        #expect(group("DIRECT", "Direct").display == ("🎯", "DIRECT"))
+        // 中文命名的订阅组：真名原样输出（仅按类型配图标）
         #expect(group("节点选择", "Selector").display == ("🚀", "节点选择"))
-        #expect(group("手动选择", "Selector").display == ("🚀", "节点选择"))
-        #expect(group("手动切换", "Selector").display == ("🚀", "节点选择"))
+        #expect(group("手动选择", "Selector").display == ("🚀", "手动选择"))
         #expect(group("自动选择", "URLTest").display == ("♻️", "自动选择"))
-        #expect(group("自动", "URLTest").display == ("♻️", "自动选择"))
+        // 旧名字表别名不再改写：真名 + 类型图标
+        #expect(group("自动", "URLTest").display == ("♻️", "自动"))
         #expect(group("全球直连", "Direct").display == ("🎯", "全球直连"))
-        #expect(group("直连", "Direct").display == ("🎯", "全球直连"))
-        // 未命中：原名保留 + 类型图标（区分度不丢；Relay/default 分支全覆盖）
+        #expect(group("直连", "Direct").display == ("🎯", "直连"))
+        #expect(group("手动切换", "Selector").display == ("🚀", "手动切换"))
+        // 类型图标矩阵（Relay/Fallback/LoadBalance + 内置项 GLOBAL/REJECT）
         #expect(group("香港IEPL", "Selector").display == ("🚀", "香港IEPL"))
         #expect(group("Custom", "LoadBalance").display == ("⚖️", "Custom"))
         #expect(group("Custom", "Fallback").display == ("🪂", "Custom"))
         #expect(group("Custom", "Relay").display == ("🔗", "Custom"))
+        #expect(group("GLOBAL", "GLOBAL").display == ("🌐", "GLOBAL"))
+        #expect(group("REJECT", "REJECT").display == ("⛔", "REJECT"))
+        // 未知类型：原名无图标（区分度不丢）
         #expect(group("Custom", "Unknown").display == ("", "Custom"))
     }
 

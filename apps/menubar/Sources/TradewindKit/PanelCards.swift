@@ -122,9 +122,8 @@ struct CurrentNodeCard: View {
     }
 
     private var currentNodeName: String? { activeGroup?.currentNode }
-    /// v0.4.15（审查 P2）：组名位与 demo 同口径用展示形态（"🚀 节点选择"，demo
-    /// curGroup 即此形态）——chips/卡片双名不一致正是用户投诉的那类偏差；
-    /// 选中/语义仍按 id（原名），映射只影响显示。
+    /// 组名位用真名+类型图标展示形态（批⑩ U-1，见 ProxyGroup.display——v0.4.15 的
+    /// 中文别名映射已退役）；选中/语义仍按 id（原名），展示只影响显示。
     private var currentGroupName: String? {
         guard let g = activeGroup else { return nil }
         return g.display.icon.isEmpty ? g.display.name : "\(g.display.icon) \(g.display.name)"
@@ -344,8 +343,8 @@ private struct GroupChips: View {
                     Button {
                         model.activeGroupID = group.id
                     } label: {
-                        // v0.4.15：pill 用 demo 语义展示形态（icon+中文名，如 "♻️ 自动选择"）；
-                        // 选中态仍按 id（原名）判定，映射只影响显示不影响语义
+                        // pill 用真名+类型图标展示形态（icon+真名，如 "♻️ Auto"——批⑩ U-1）；
+                        // 选中态仍按 id（原名）判定，展示不影响语义
                         Text(group.display.icon.isEmpty
                              ? group.display.name
                              : "\(group.display.icon) \(group.display.name)")

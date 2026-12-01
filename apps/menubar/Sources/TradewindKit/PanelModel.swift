@@ -17,7 +17,7 @@ struct ProxyGroup: Identifiable, Equatable {
 
     let id: String
     let name: String
-    /// mihomo 组类型（Selector/URLTest/Fallback/LoadBalance/Relay），展示名映射依据
+    /// mihomo 组类型（Selector/URLTest/Fallback/LoadBalance/Relay 等），展示图标映射依据
     let type: String
     let nodes: [Node]
     let currentNode: String?
@@ -39,28 +39,24 @@ struct ProxyGroup: Identifiable, Equatable {
         }
     }
 
-    /// 策略组展示形态（v0.4.15，用户反馈 pill 显示"Auto/Proxy"与 demo 的
-    /// "节点选择/自动选择/全球直连"不一致）：中文名+图标按 demo 语义映射。
-    /// WHY 名字表优先于类型：订阅可含多个同类型组（如多个地区 Selector），
-    /// 全按类型映射会重名；仅常见英文名（demo mock 形态）映射为 demo 中文语义。
-    /// 未命中组保持原名+类型图标（不丢区分度）。
+    /// 策略组展示形态（批⑩ U-1：v0.4.15 中文名映射的**反转**，2026-12-01 用户拍板
+    /// "真名优先，前后端/CLI/面板四方一致防错"）：名字恒真名——显示名与内核 API、
+    /// CLI、网页面板不一致时，用户对着壳选的节点在 CLI/网页面板里对不上号（v0.4.15
+    /// 名字表即此事故源，真机 runtime.yaml 实际组名就是 Proxy/Auto）。订阅组名本身
+    /// 杂乱也是真相，不再美化；⚠️ 勿再回翻名字映射表。图标按组类型配（demo 语义色）。
     var display: (icon: String, name: String) {
-        switch name {
-        case "Proxy", "节点选择", "手动选择", "手动切换":
-            return ("🚀", "节点选择")
-        case "Auto", "自动选择", "自动":
-            return ("♻️", "自动选择")
-        case "DIRECT", "全球直连", "直连":
-            return ("🎯", "全球直连")
-        default:
-            switch type {
-            case "Selector": return ("🚀", name)
-            case "URLTest": return ("♻️", name)
-            case "Fallback": return ("🪂", name)
-            case "LoadBalance": return ("⚖️", name)
-            case "Relay": return ("🔗", name)
-            default: return ("", name)
-            }
+        switch type {
+        case "Selector": return ("🚀", name)
+        case "URLTest": return ("♻️", name)
+        case "Fallback": return ("🪂", name)
+        case "LoadBalance": return ("⚖️", name)
+        case "Relay": return ("🔗", name)
+        // DIRECT/REJECT：mihomo API 实际 type 拼写为 "Direct"/"Reject"，方案表按
+        // 内置名记 "DIRECT"/"REJECT"——两拼写都吃，内置项不丢图标
+        case "DIRECT", "Direct": return ("🎯", name)
+        case "REJECT", "Reject": return ("⛔", name)
+        case "GLOBAL": return ("🌐", name)
+        default: return ("", name) // 未知类型：原名无图标（区分度不丢）
         }
     }
 }
