@@ -49,7 +49,10 @@ func newCoreFixture(t *testing.T) *coreFixture {
 	if err := os.WriteFile(f.coreBin, []byte(fakeCoreScript(upstreamOldTag)), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(f.f.home.Sidecar(), []byte("aaaa  "+f.coreBin+"\n"), 0o600); err != nil {
+	// sidecar 记 bin 真实 sha（批⑩ P2-3：盘上一致对）——"已是最新"早退前会复核
+	// bin/sidecar 一致性，占位假 sha 会把早退误判成错配重装
+	if err := os.WriteFile(f.f.home.Sidecar(),
+		[]byte(sha256Hex([]byte(fakeCoreScript(upstreamOldTag)))+"  "+f.coreBin+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// 上游假 API（gzip 资产 + digest；gzTag 动态读取——测试体内可改写候选版本）
@@ -243,8 +246,13 @@ func TestSelfUpdateCoreCandidateVersionMismatchAborts(t *testing.T) {
 
 func TestSelfUpdateCoreAlreadyLatestViaProbe(t *testing.T) {
 	c := newCoreFixture(t)
-	// 运行中且已是最新：bin 内容即新版（探针据此报 tag）
+	// 运行中且已是最新：bin 内容即新版（探针据此报 tag），sidecar 随 bin 重写为
+	// 真实 sha（盘上一致对——早退一致性复核的前提）
 	if err := os.WriteFile(c.coreBin, []byte(fakeCoreScript(upstreamTag)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(c.f.home.Sidecar(),
+		[]byte(sha256Hex([]byte(fakeCoreScript(upstreamTag)))+"  "+c.coreBin+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	pinServiceAnchor(t, true) // 已装特权服务，但"已是最新"没有换盘
@@ -296,10 +304,14 @@ func TestSelfUpdateCoreRemindsTunReinstallWhenServiceInstalled(t *testing.T) {
 }
 
 func TestSelfUpdateCoreAlreadyLatestViaLocalReadout(t *testing.T) {
-	// 未运行场景（评审 P3）：bin/mihomo -v 本地回读含 tag → 已是最新
+	// 未运行场景（评审 P3）：bin/mihomo -v 本地回读含 tag → 已是最新；sidecar 随
+	// bin 重写为真实 sha（盘上一致对——早退一致性复核的前提）
 	c := newCoreFixture(t)
-	// 未运行场景（评审 P3）：bin/mihomo -v 本地回读含 tag → 已是最新
 	if err := os.WriteFile(c.coreBin, []byte(fakeCoreScript(upstreamTag)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(c.f.home.Sidecar(),
+		[]byte(sha256Hex([]byte(fakeCoreScript(upstreamTag)))+"  "+c.coreBin+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	env := c.env()
@@ -337,8 +349,9 @@ func TestSelfUpdateCoreHandshakeFailureRollsBack(t *testing.T) {
 	if c.f.kickstarted != 2 {
 		t.Fatalf("kickstart count = %d, want 2 (initial + rollback)", c.f.kickstarted)
 	}
-	if err := core.VerifyBinary(c.f.home.Bin(), c.f.home.Sidecar()); err == nil {
-		t.Fatal("restored sidecar content is the old placeholder; mismatch expected against fake binary")
+	// 回滚恢复的 bin/sidecar 是一致对（fixture sidecar=旧 bin 真实 sha）→ 校验通过
+	if err := core.VerifyBinary(c.f.home.Bin(), c.f.home.Sidecar()); err != nil {
+		t.Fatalf("restored bin/sidecar pair must verify: %v", err)
 	}
 }
 

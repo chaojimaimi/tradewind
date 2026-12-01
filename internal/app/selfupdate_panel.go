@@ -103,14 +103,24 @@ func SelfUpdatePanel(ctx context.Context, home paths.Home, env selfUpdateEnv) (s
 		_ = os.RemoveAll(newDir)
 		return "", "", err
 	}
-	// 步 6-7：原子换目录 + 落 sidecar
+	// 步 6-7：原子换目录 + 落 sidecar。锁段=swap+sidecar 落盘（批⑩ P2-3：防目录/
+	// sidecar 瞬态错配，acquireDaemonLock 有界 35s）。WHY 收窄：锁只包秒级纯换盘
+	// 文件操作——含 stop/拉回会与 start 侧关停锁构成跨进程锁序反转（R3，同
+	// selfupdate_core.go 注）；段内失败分支先显式 Release 再返回（锁只在调用层加）。
+	lock, err := acquireDaemonLock(home)
+	if err != nil {
+		return "", "", err
+	}
 	if err := swapPanelUIDir(home, newDir); err != nil {
+		lock.Release()
 		return "", "", err
 	}
 	sc := panelSidecar{Tag: rel.Tag, AppVersion: appVersion, UpdatedAt: time.Now().Unix()}
 	if err := writePanelSidecar(home, sc); err != nil {
+		lock.Release()
 		return "", "", err
 	}
+	lock.Release()
 	fmt.Fprintf(env.progress, "panel self-updated -> %s（sidecar 落 %s）\n", rel.Tag, home.UIVersionFile())
 	return rel.Tag, appVersion, nil
 }

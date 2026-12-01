@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
@@ -184,13 +185,24 @@ func SelfUpdate(ctx context.Context, home paths.Home, env selfUpdateEnv) (string
 			return "", err
 		}
 	}
-	// 步 6：双路径替换（rm+cp 新 inode，chmod 0755；相同只换一次）
+	// 步 6：双路径替换（相邻 tmp+rename 原子换新 inode，chmod 0755；相同只换一次）。
+	// 锁段=纯换盘循环（批⑩ P2-3，acquireDaemonLock 有界 35s）。WHY 收窄：锁若含上
+	// 方 stopCore/下方 bringCoreBack 会与 start 侧 markStopped/cleanupResidues 的关
+	// 停锁构成跨进程锁序反转（StopW 只等 20s vs 锁 35s，R3）→ stop/拉回一律锁外，
+	// 锁只包秒级文件操作。取锁失败即中止（bin 未动、可重入）——与换盘循环其余步骤
+	// 的失败语义一致，无锁硬闯会击穿与本锁的互斥。
+	lock, err := acquireDaemonLock(home)
+	if err != nil {
+		return "", err
+	}
 	for _, target := range targets {
 		fmt.Fprintf(env.progress, "replacing %s ...\n", target)
 		if err := replaceBinary(payload, target); err != nil {
+			lock.Release()
 			return "", err
 		}
 	}
+	lock.Release()
 	secret := store.ReadSecret(home)
 	if !wasRunning {
 		// 步 8（未运行分支）：只换盘，提示下次启动生效
@@ -364,30 +376,57 @@ func downloadAssetByID(ctx context.Context, client *release.Client, asset releas
 	return nil
 }
 
-// replaceBinary 以 rm+cp 换新 inode（铁律 F8：严禁 cp 原地覆写运行中二进制——
-// SIGKILL exit 137），落位 chmod 0755（显式 chmod 收敛 umask）。
-func replaceBinary(src, dst string) error {
-	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("app: remove %s: %w", dst, err)
+// adjacentTmpName 生成 dst 同目录相邻 tmp 名（dst+".tmp."+<8 字节 crypto/rand hex>）。
+// WHY 同目录：os.Rename 跨设备会 EXDEV（R6）；相邻路径保证同文件系统内原子换名。
+func adjacentTmpName(dst string) (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("app: rand tmp name: %w", err)
 	}
+	return dst + ".tmp." + hex.EncodeToString(b[:]), nil
+}
+
+// replaceBinary 以相邻 tmp + rename 原子换盘（批⑩ P2-3/F6）。旧实现 Remove(dst)+
+// OpenFile(TRUNC) 直写有两个窗口：rm 后写完前路径缺失；写中途被 kill = 半截文件
+// 落正位（版本恰好==target 时重跑 self-update 会早退假成功，下次 start VerifyBinary
+// 拒启且无指引）。rename 是原子 dirent 替换：任一时刻 dst 要么旧完整要么新完整，
+// 运行中进程持旧 inode 不受影响（铁律 F8 精神不变——严禁原地覆写，rename 同样换新
+// inode）。失败路径只清理自己的 tmp，正位目标零改动。
+func replaceBinary(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return fmt.Errorf("app: open %s: %w", src, err)
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	tmp, err := adjacentTmpName(dst)
 	if err != nil {
-		return fmt.Errorf("app: create %s: %w", dst, err)
+		return err
+	}
+	cleanup := func() { _ = os.Remove(tmp) } // 失败只清自己这份 tmp
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	if err != nil {
+		return fmt.Errorf("app: create %s: %w", tmp, err)
 	}
 	_, copyErr := io.Copy(out, in)
 	closeErr := out.Close()
 	if copyErr != nil {
-		return fmt.Errorf("app: replace %s: %w", dst, copyErr)
+		cleanup()
+		return fmt.Errorf("app: write %s: %w", tmp, copyErr)
 	}
 	if closeErr != nil {
+		cleanup()
 		return closeErr
 	}
-	return os.Chmod(dst, 0o755)
+	// 显式 chmod 收敛 umask（rename 保留 tmp 的落盘权限位）
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		cleanup()
+		return fmt.Errorf("app: chmod %s: %w", tmp, err)
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		cleanup()
+		return fmt.Errorf("app: rename %s -> %s: %w", tmp, dst, err)
+	}
+	return nil
 }
 
 // extractTarEntry 从 tar.gz 提取单个条目到 dest（路径穿越防御：Clean(name) 必须

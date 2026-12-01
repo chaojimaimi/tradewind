@@ -44,7 +44,9 @@ func VerifyBinary(binPath, sidecarPath string) error {
 	}
 	actual := hex.EncodeToString(h.Sum(nil))
 	if actual != expected {
-		return fmt.Errorf("core: sha256 mismatch for %s: got %s, want %s (refusing to start)",
+		// 批⑩ P2-3：拒启错误附自愈指引——bin/sidecar 错配（换盘中断残留）唯一的
+		// 修复入口是 --core 重装（重装尾段按新 bin 重写 sidecar）
+		return fmt.Errorf("core: sha256 mismatch for %s: got %s, want %s (refusing to start); 可重跑 tradewind self-update --core 修复",
 			binPath, actual, expected)
 	}
 	return nil

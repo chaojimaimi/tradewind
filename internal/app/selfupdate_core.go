@@ -51,8 +51,15 @@ func SelfUpdateCore(ctx context.Context, home paths.Home, env selfUpdateEnv) (st
 	}
 	// 步 2：当前内核版本比对（运行中 /version 探针；未运行 bin/mihomo -v 本地回读，评审 P3）
 	if coreIsUpstreamVersion(ctx, home, env, tag) {
-		fmt.Fprintf(env.progress, "内核已是最新（%s），nothing to do\n", tag)
-		return tag, nil
+		// 早退自愈（批⑩ P2-3/F6）：版本相等只证明 -v 回读，不证明盘上完整——
+		// 换盘中断可能留下 bin/sidecar 错配且版本恰好==target → 旧代码早退假成功，
+		// 下次 start VerifyBinary 拒启且无指引。盘上一致性复核不符 → 不早退，走
+		// 完整重装（重装尾段会把 sidecar 按 bin 重写，错配就此收敛）。
+		if coreBinSidecarConsistent(home) {
+			fmt.Fprintf(env.progress, "内核已是最新（%s），nothing to do\n", tag)
+			return tag, nil
+		}
+		fmt.Fprintln(env.progress, "binary/sidecar mismatch; reinstalling")
 	}
 	// 拉回所需 exe 先解析（kickstart 分支不用，spawn 分支必需；快失败）
 	callerExe, err := env.executable()
@@ -89,34 +96,50 @@ func SelfUpdateCore(ctx context.Context, home paths.Home, env selfUpdateEnv) (st
 			return "", err
 		}
 	}
+	// 换盘锁段（批⑩ P2-3）=[prev 轮换 → swap → sidecar 重写]，acquireDaemonLock
+	// 有界 35s。WHY 收窄：锁若含上方 stopCore/下方 bringBack 会与 start 侧
+	// markStopped/cleanupResidues 的关停锁构成跨进程锁序反转（StopW 只等 20s vs 锁
+	// 35s，R3）→ stopCore 留锁外，锁只包秒级纯换盘文件操作。段内失败分支分写：先
+	// 收敛/还原再显式 Release（禁 defer——锁只在调用层加，防嵌套自旋，同 run.go）。
+	lock, err := acquireDaemonLock(home)
+	if err != nil {
+		return "", err
+	}
 	prev, prevSidecar := home.Bin()+".prev", home.Sidecar()+".prev.sha256"
 	hasPrev := false
 	if _, err := os.Stat(home.Bin()); err == nil {
 		if err := os.Rename(home.Bin(), prev); err != nil {
+			lock.Release()
 			return "", fmt.Errorf("app: keep prev core: %w", err)
 		}
 		if err := os.Rename(home.Sidecar(), prevSidecar); err != nil {
 			_ = os.Rename(prev, home.Bin()) // 收敛半途态
+			lock.Release()
 			return "", fmt.Errorf("app: keep prev sidecar: %w", err)
 		}
 		hasPrev = true
 	} else if !errors.Is(err, os.ErrNotExist) {
+		lock.Release()
 		return "", err
 	}
 	if err := replaceBinary(candidate, home.Bin()); err != nil {
 		restorePrevCore(home, hasPrev, prev, prevSidecar)
+		lock.Release()
 		return "", err
 	}
 	// 重写 mihomo.sha256 sidecar（F6 格式 <hex>  <绝对路径>，crypto/sha256 本地算）
 	sum, err := sha256SumFile(home.Bin())
 	if err != nil {
 		restorePrevCore(home, hasPrev, prev, prevSidecar)
+		lock.Release()
 		return "", err
 	}
 	if err := store.WriteFileRaw(home.Sidecar(), []byte(fmt.Sprintf("%s  %s\n", sum, home.Bin()))); err != nil {
 		restorePrevCore(home, hasPrev, prev, prevSidecar)
+		lock.Release()
 		return "", err
 	}
+	lock.Release()
 	// 步 5（未运行分支）：换盘 + sidecar 即可，无回滚触发点（评审 P3）
 	if !wasRunning {
 		fmt.Fprintln(env.progress, "core replaced (sidecar rewritten); takes effect on next start（下次启动生效）")
@@ -163,6 +186,26 @@ func coreIsUpstreamVersion(ctx context.Context, home paths.Home, env selfUpdateE
 		return false
 	}
 	return strings.Contains(strings.SplitN(out, "\n", 2)[0], tag)
+}
+
+// coreBinSidecarConsistent 复核盘上 bin/sidecar 一致性（sidecar 首字段 sha256 与
+// bin 实算比对，F6 格式；与 core.VerifyBinary 同构但只读不判启停）。bin/sidecar
+// 缺失、不可读或首字段过短 → 不一致（走完整重装自愈，与 readPanelSidecar 的
+// 「无法证明同源即升级」同一哲学）。
+func coreBinSidecarConsistent(home paths.Home) bool {
+	sum, err := sha256SumFile(home.Bin())
+	if err != nil {
+		return false
+	}
+	data, err := os.ReadFile(home.Sidecar())
+	if err != nil {
+		return false
+	}
+	line := strings.TrimSpace(strings.SplitN(string(data), "\n", 2)[0])
+	if len(line) < 64 {
+		return false
+	}
+	return strings.ToLower(line[:64]) == sum
 }
 
 // coreVersionMatchesTag 握手版本校验：/version 返回含 tag。
