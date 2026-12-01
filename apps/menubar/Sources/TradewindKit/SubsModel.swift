@@ -11,9 +11,10 @@ struct SubsExtraTraffic: Codable, Equatable {
 }
 
 /// `list --json` 单条完整解码（Go app.ProfileJSON 对齐，snake_case 直用）。
-/// WHY 两个可选（c2 审查 P1 同款陷阱，勿改非可选）：Go omitempty——
+/// WHY 可选（c2 审查 P1 同款陷阱，勿改非可选）：Go omitempty——
 /// update_interval 在 off 档（写 0）/新订阅（恒 0）输出**缺键**；allow_auto_update
-/// 为指针（nil=未设置=默认允许）且 omitempty 吞 nil。
+/// 为指针（nil=未设置=默认允许）且 omitempty 吞 nil；last_error/last_error_at 仅在
+/// 最近一次自动更新失败后出现（成功轮清除→缺键，旧 CLI 亦缺键）。
 struct SubsCardEntry: Codable, Equatable {
     let current: Bool
     let uid: String
@@ -26,11 +27,18 @@ struct SubsCardEntry: Codable, Equatable {
     var extra: SubsExtraTraffic
     let allowAutoUpdate: Bool?
     let updateInterval: Int?
+    /// 最近一次**自动更新**失败的精简原因（c10b P2-11；Go 侧写入前已脱敏——
+    /// 不含 URL/token/内部路径，壳原样透传不加工。nil/缺键=最近更新成功或旧数据）
+    let lastError: String?
+    /// lastError 的 unix 秒（updated 同口径；成功轮清除 → omitempty 缺键）
+    let lastErrorAt: Int64?
 
     enum CodingKeys: String, CodingKey {
         case current, uid, name, type, url, updated, extra
         case allowAutoUpdate = "allow_auto_update"
         case updateInterval = "update_interval"
+        case lastError = "last_error"
+        case lastErrorAt = "last_error_at"
     }
 
     /// 解码单行 JSON 数组（空表输出 []）。
@@ -111,6 +119,33 @@ enum SubsPaneLogic {
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         return formatter
     }
+
+    // MARK: 自动更新失败行（c10b P2-11：订阅卡渲染最近一次自动更新失败）
+
+    /// 「上次自动更新失败」的新鲜度窗口（距今 ≤24h 才渲染；更旧的失败不再打扰
+    /// ——下一次成功轮会清掉 Go 侧 last_error/last_error_at 两字段）
+    static let lastErrorFreshWindow: Int64 = 24 * 60 * 60
+
+    /// 简单相对时间（分钟/小时/天向下取整；不足 1 分钟记 1 分钟——不出现"0 分钟前"，
+    /// 负值防御同口径，调用方 lastErrorLine 已另有 ≥0 门）
+    static func relativeAgeText(seconds: Int64) -> String {
+        switch seconds {
+        case ..<3_600: return "\(max(seconds / 60, 1)) 分钟"
+        case 3_600..<86_400: return "\(seconds / 3_600) 小时"
+        default: return "\(seconds / 86_400) 天"
+        }
+    }
+
+    /// 「上次自动更新失败」行拼装（可单测纯函数，视图按返回值 nil 与否决定渲染）。
+    /// 渲染门：lastError 非空 且 lastErrorAt 距今 0…≤24h；缺文案、缺时间戳/0 值
+    /// （旧 CLI 或未记录）、未来时间戳（时钟偏斜防御）与超窗一律 nil=不渲染。
+    static func lastErrorLine(lastError: String?, lastErrorAt: Int64?, now: Int64) -> String? {
+        guard let lastError, !lastError.isEmpty,
+              let lastErrorAt, lastErrorAt > 0 else { return nil }
+        let elapsed = now - lastErrorAt
+        guard elapsed >= 0, elapsed <= lastErrorFreshWindow else { return nil }
+        return "上次自动更新失败：\(lastError)（\(relativeAgeText(seconds: elapsed))前）"
+    }
 }
 
 // MARK: - 订阅管理页模型（M3-plan §11.3 页 1）
@@ -164,7 +199,7 @@ final class SubsModel: ObservableObject {
         await add(url: url, name: name, success: "订阅已导入")
     }
 
-    /// 实现体（成功文案可注入：URL scheme 导入补"可订阅管理页改名"落点提示）。
+    /// 实现体（成功文案可注入：URL scheme 导入补"可订阅管理页重命名"落点提示）。
     @discardableResult
     private func add(url: String, name: String, success: String) async -> Bool {
         let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -193,7 +228,7 @@ final class SubsModel: ObservableObject {
             showToast("有操作在途，请稍后再试")
             return false
         }
-        return await add(url: url, name: "", success: "订阅已导入（可订阅管理页改名）")
+        return await add(url: url, name: "", success: "订阅已导入（可订阅管理页重命名）")
     }
 
     /// 单订阅更新（卡片 ↻ 更新）。
@@ -249,7 +284,7 @@ final class SubsModel: ObservableObject {
         }
     }
 
-    /// 重命名订阅（卡片 ✎ 改名；M3-plan §14 R1，纯索引写无热重载）。
+    /// 重命名订阅（卡片 ✎ 重命名；M3-plan §14 R1，纯索引写无热重载）。
     /// 名称空白为壳侧前置校验（同 add 口径），不落 CLI；与其他条目重名由 Go 侧
     /// 拒绝（resolveProfile 同名歧义的防线，rename 不得制造重名）。
     @discardableResult

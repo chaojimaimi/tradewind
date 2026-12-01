@@ -3,8 +3,9 @@ import SwiftUI
 // MARK: - 页 1 订阅管理（M3-plan §11.3 页 1，demo :414-424 + :765-806）
 //
 // 结构：顶部说明 + 按钮行 [＋ 添加订阅][↻ 全部更新] + 订阅卡列表。
-// 卡片：名称+“当前”chip / 元信息+更新时间 / 流量条（>85% warn 色）/ 到期 foot /
-// 操作按钮（更新 / 改名[改名 sheet 预填现名，§14 R1] / 设为当前[非当前] / 删除[danger]）。
+// 卡片：名称+“当前”chip / 元信息+更新时间 / 自动更新失败行（≤24h，批⑩ c10b）/
+// 流量条（>85% warn 色）/ 到期 foot /
+// 操作按钮（更新 / 重命名[重命名 sheet 预填现名，§14 R1] / 设为当前[非当前] / 删除[danger]）。
 // 删除 confirm 用 SwiftUI .alert（GeneralPane 同款选型：窗口句柄取 NSAlert
 // 不可靠）；删 current 直接传 --force 且文案含裸内核态警示（UI 二次确认语义）。
 // WHY 不自建 ScrollView：宿主 ShellSettingsView.paneContent 已提供整页滚动
@@ -188,6 +189,14 @@ private struct SubCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             topRow
+            if let errorLine = lastErrorLine {
+                // c10b P2-11：最近一次自动更新失败提示行（调度失败此前只落 CLI stdout、
+                // 无任何 UI 面）——次要文本色醒目但不喧宾夺主；渲染门与文案拼装在
+                // SubsPaneLogic.lastErrorLine（可单测纯函数）
+                Text(errorLine)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.secondary(scheme))
+            }
             trafficBlock
             footRow
         }
@@ -197,6 +206,13 @@ private struct SubCardView: View {
         .background(Theme.cardBackground(scheme))
         .clipShape(RoundedRectangle(cornerRadius: Theme.radiusCard))
         .overlay(currentBorder)
+    }
+
+    /// 自动更新失败行（nil=不渲染）；now 取系统时钟（unix 秒，updated 同口径）
+    private var lastErrorLine: String? {
+        SubsPaneLogic.lastErrorLine(lastError: entry.lastError,
+                                    lastErrorAt: entry.lastErrorAt,
+                                    now: Int64(Date().timeIntervalSince1970))
     }
 
     /// 当前订阅：inset 1.5px brand 55% 描边（demo .sub-card.current）
@@ -246,8 +262,8 @@ private struct SubCardView: View {
     private var actionButtons: some View {
         HStack(spacing: 6) { // demo .sub-actions gap 6
             FootButton(horizontalPadding: 10) { onUpdate() } label: { Text("↻ 更新") }
-            // ✎ 改名（§14 R1）：纯索引写（name 不进合成配置），改名 sheet 预填现名
-            FootButton(horizontalPadding: 10) { onRename() } label: { Text("✎ 改名") }
+            // ✎ 重命名（§14 R1）：纯索引写（name 不进合成配置），重命名 sheet 预填现名
+            FootButton(horizontalPadding: 10) { onRename() } label: { Text("✎ 重命名") }
             if !entry.current {
                 FootButton(horizontalPadding: 10) { onUse() } label: { Text("设为当前") }
             }

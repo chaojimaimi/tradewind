@@ -84,7 +84,8 @@ private let subsListAfterMutation =
             updated: 1763600000,
             extra: SubsExtraTraffic(upload: 1073741824, download: 5368709120,
                                     total: 107374182400, expire: 1798761600),
-            allowAutoUpdate: true, updateInterval: 43200))
+            allowAutoUpdate: true, updateInterval: 43200,
+            lastError: nil, lastErrorAt: nil)) // fixture 无失败记录：缺键解码为 nil
         #expect(fake.calls == [["list", "--json"]]) // 读操作走常规 runner
     }
 
@@ -97,7 +98,21 @@ private let subsListAfterMutation =
         #expect(entries.count == 1)
         #expect(entries[0].allowAutoUpdate == nil) // nil=未设置（默认允许）
         #expect(entries[0].updateInterval == nil) // omitempty 缺键
+        #expect(entries[0].lastError == nil) // c10b：无失败记录（成功轮清除）缺键
+        #expect(entries[0].lastErrorAt == nil)
         #expect(entries[0].extra.expire == 0) // 0=到期未知（展示层落"未知"）
+    }
+
+    /// c10b P2-11：自动更新失败字段解码——snake_case 键 `last_error`/`last_error_at`
+    /// （与 status --json 口径一致）。lastError 为 Go 侧脱敏后的精简原因，壳**原样
+    /// 透传**（不加工不截断——脱敏在写入端保证）；lastErrorAt=unix 秒（updated 同口径）
+    @Test func decodeCarriesLastErrorFieldsVerbatim() async throws {
+        let line = #"[{"current":false,"uid":"u9","name":"会失败的订阅","type":"remote","updated":1763600000,"extra":{"upload":0,"download":0,"total":0,"expire":0},"last_error":"fetch 失败：HTTP 502","last_error_at":1763600100}]"#
+        let fake = FakeRunner(FakeRunner.Reply(output: line, exitCode: 0))
+        let entries = try await CoreBridge(runner: fake).subsListJSON()
+        let entry = try #require(entries.first)
+        #expect(entry.lastError == "fetch 失败：HTTP 502") // 脱敏文案原样透传
+        #expect(entry.lastErrorAt == 1_763_600_100)
     }
 
     @Test func decodeToleratesEmptyTable() async throws {
@@ -154,6 +169,50 @@ private let subsListAfterMutation =
         #expect(SubsPaneLogic.dateText(0, formatter: formatter) == nil)
         #expect(SubsPaneLogic.dateText(-5, formatter: formatter) == nil)
         #expect(SubsPaneLogic.dateText(1_798_761_600, formatter: formatter) == "2027-01-01 00:00")
+    }
+
+    // MARK: c10b P2-11 自动更新失败行（相对时间档位 + 渲染门矩阵）
+
+    /// 相对时间档位：分钟/小时/天向下取整（不足 1 分钟记 1 分钟，不出现"0 分钟前"；
+    /// ≥24h 归"天"档）
+    @Test func relativeAgeTextLadderMinutesHoursDays() {
+        #expect(SubsPaneLogic.relativeAgeText(seconds: 0) == "1 分钟")
+        #expect(SubsPaneLogic.relativeAgeText(seconds: 30) == "1 分钟")
+        #expect(SubsPaneLogic.relativeAgeText(seconds: 90) == "1 分钟")
+        #expect(SubsPaneLogic.relativeAgeText(seconds: 3_599) == "59 分钟")
+        #expect(SubsPaneLogic.relativeAgeText(seconds: 3_600) == "1 小时")
+        #expect(SubsPaneLogic.relativeAgeText(seconds: 7_200) == "2 小时")
+        #expect(SubsPaneLogic.relativeAgeText(seconds: 86_399) == "23 小时")
+        #expect(SubsPaneLogic.relativeAgeText(seconds: 86_400) == "1 天")
+        #expect(SubsPaneLogic.relativeAgeText(seconds: 172_800) == "2 天")
+    }
+
+    /// 渲染门矩阵（c10b）：lastError 非空 且 lastErrorAt 距今 0…≤24h 才渲染；
+    /// 缺文案/空文案、缺时间戳/0 值（旧 CLI）、未来时间戳（时钟偏斜防御）、
+    /// 超 24h（更旧的失败不再打扰——下次成功轮清字段）一律 nil=不渲染
+    @Test func lastErrorLineRenderGateAndFormatting() {
+        let fresh = Int64(1_763_600_100)
+        let now = fresh + 300
+        // 正常：整行文案拼装（分钟档相对时间）
+        #expect(SubsPaneLogic.lastErrorLine(
+            lastError: "fetch 失败：HTTP 502", lastErrorAt: fresh, now: now)
+            == "上次自动更新失败：fetch 失败：HTTP 502（5 分钟前）")
+        // 文案缺失/空：不渲染
+        #expect(SubsPaneLogic.lastErrorLine(lastError: nil, lastErrorAt: fresh, now: now) == nil)
+        #expect(SubsPaneLogic.lastErrorLine(lastError: "", lastErrorAt: fresh, now: now) == nil)
+        // 时间戳缺失/0 值：不渲染
+        #expect(SubsPaneLogic.lastErrorLine(lastError: "DNS 解析失败", lastErrorAt: nil, now: now) == nil)
+        #expect(SubsPaneLogic.lastErrorLine(lastError: "DNS 解析失败", lastErrorAt: 0, now: now) == nil)
+        // 24h 边界：恰 24h 渲染（≤24h，档位已归"天"），超 1 秒不渲染
+        let edge = fresh + 86_400
+        #expect(SubsPaneLogic.lastErrorLine(
+            lastError: "DNS 解析失败", lastErrorAt: fresh, now: edge)
+            == "上次自动更新失败：DNS 解析失败（1 天前）")
+        #expect(SubsPaneLogic.lastErrorLine(
+            lastError: "DNS 解析失败", lastErrorAt: fresh, now: edge + 1) == nil)
+        // 未来时间戳（时钟偏斜）：不渲染
+        #expect(SubsPaneLogic.lastErrorLine(
+            lastError: "DNS 解析失败", lastErrorAt: now + 60, now: now) == nil)
     }
 }
 
@@ -216,7 +275,7 @@ private let subsListAfterMutation =
             current: true, uid: "b89ed456", name: "TrojanFlare", type: "remote",
             url: "https://sub.trojanflare.one/api/v1/client/subscribe", updated: 1,
             extra: SubsExtraTraffic(upload: 0, download: 0, total: 0, expire: 0),
-            allowAutoUpdate: nil, updateInterval: nil)
+            allowAutoUpdate: nil, updateInterval: nil, lastError: nil, lastErrorAt: nil)
         let (model, fake) = await loadedModel([
             .init(output: subsListFixture, exitCode: 0), // load
             .init(output: "", exitCode: 0), // subs delete --force
@@ -236,7 +295,7 @@ private let subsListAfterMutation =
             current: false, uid: "a1b2c3d4", name: "本地备份", type: "file",
             url: nil, updated: 1,
             extra: SubsExtraTraffic(upload: 0, download: 0, total: 0, expire: 0),
-            allowAutoUpdate: nil, updateInterval: nil)
+            allowAutoUpdate: nil, updateInterval: nil, lastError: nil, lastErrorAt: nil)
         let (model, fake) = await loadedModel([
             .init(output: subsListFixture, exitCode: 0),
             .init(output: "", exitCode: 0),

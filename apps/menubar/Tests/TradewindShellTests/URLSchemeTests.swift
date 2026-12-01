@@ -175,6 +175,6 @@ import Testing
         let ok = await model.importFromURLScheme("https://example.com/sub")
         #expect(ok)
         #expect(fake.calls.first == ["add", "https://example.com/sub"]) // 名称空白省略 --name
-        #expect(model.toast == "订阅已导入（可订阅管理页改名）")
+        #expect(model.toast == "订阅已导入（可订阅管理页重命名）")
     }
 }
