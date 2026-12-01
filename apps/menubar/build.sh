@@ -109,6 +109,8 @@ fi
 # Latest 资产；public 前私有仓 404 → Sparkle 标准错误窗不静默，README/报告注明）。
 # SUPublicEDKey 从 sparkle-eddsa-pub.txt 注入（batch5 §3.4：首次 generate_keys 的
 # stdout 捕获公钥后写入入仓）；缺失/空 → stderr 警告 + 跳过注入（构建不失败，评审 P3）。
+# 自动检查两键（批⑨ P1-3）：Sparkle 2 的 Info.plist 键——SUEnableAutomaticChecks 默认开 +
+# SUScheduledCheckInterval=86400s 每日，与关于页「自动检查已启用（每日）」文案一致；用户 defaults 显式设置优先（不覆盖用户意图）。
 SU_FEED_URL="https://github.com/chaojimaimi/tradewind/releases/latest/download/appcast.xml"
 PUB_KEY_LINE=""
 if [ -f "$DIR/sparkle-eddsa-pub.txt" ]; then
@@ -153,6 +155,10 @@ cat > "$APP/Contents/Info.plist" <<EOF
 	<string>MIT License</string>
 	<key>SUFeedURL</key>
 	<string>$SU_FEED_URL</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
 $PUB_KEY_LINE
 	<key>CFBundleURLTypes</key>
 	<array>

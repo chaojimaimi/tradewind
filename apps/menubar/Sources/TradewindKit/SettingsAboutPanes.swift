@@ -174,16 +174,19 @@ struct EnhanceEditSheet: View {
 /// 丢失）；Bundle.module.url + NSImage(contentsOf:) 是确定路径（AboutBrandTests 锁点）。
 struct AboutPane: View {
     @ObservedObject var model: SettingsModel
-    /// 更新服务（batch5 §3.2：Sparkle 薄包装；测试注入 startsUpdater=false 实例，
-    /// 生产默认 @StateObject 自管——SettingsModel 不动约束不变）
-    @StateObject private var updateService: UpdateService
+    /// 更新服务（批⑨ P1-3）：updater 生命周期随进程（App 层单例，经 SettingsWindowController
+    /// 透传），本页只消费——@ObservedObject 观察而非旧 @StateObject 自管，页面重建不丢
+    /// Sparkle 装配态（R8：状态源在 App 层，重建反而应保留）。
+    @ObservedObject var updateService: UpdateService
     @Environment(\.colorScheme) private var scheme
 
-    /// WHY 显式 init：默认 @StateObject 自管生产装配（updater 启动 + 每日自动检查），
+    /// WHY 必填 init（批⑨ P1-3）：装配点收敛到 App 层进程级单例，删掉旧
+    /// `?? 自管` 默认装配——旧 @StateObject 把 updater 生命周期钉在关于页挂载期，
+    /// 页面卸载即停 updater 与每日自动检查（「自动检查已启用（每日）」文案失实的根因）；
     /// 测试注入 startsUpdater=false 实例（F11 壳测试不触网）。
-    init(model: SettingsModel, updateService: UpdateService? = nil) {
+    init(model: SettingsModel, updateService: UpdateService) {
         self.model = model
-        _updateService = StateObject(wrappedValue: updateService ?? UpdateService())
+        self.updateService = updateService
     }
 
     /// 品牌位图（进程级单次加载；资源缺失时 nil 走兜底块，绝不静默空渲染）

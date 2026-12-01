@@ -259,14 +259,16 @@ private let statusWithoutProfileJSON =
         #expect(SettingsPane.about.title == "关于")
     }
 
-    /// 装配单测公共入口（降级桥 + 壳级 TrafficStore/ConnectionsStore 显式注入；
-    /// WHY 无默认参数：@MainActor init 默认值在非隔离调用点求值会编译错误）
+    /// 装配单测公共入口（降级桥 + 壳级 TrafficStore/ConnectionsStore/UpdateService 显式注入；
+    /// WHY 无默认参数：@MainActor init 默认值在非隔离调用点求值会编译错误；
+    /// updateService startsUpdater:false 不触网——批⑨ P1-3 必填透传）
     private static func makeController() -> SettingsWindowController {
         SettingsWindowController(model: SettingsModel(bridge: nil),
                                  subsModel: SubsModel(bridge: nil),
                                  traffic: TrafficStore(defaults: nil),
                                  connectionsStore: ConnectionsStore(bridge: nil),
                                  guardModel: GuardModel(bridge: nil),
+                                 updateService: UpdateService(startsUpdater: false),
                                  importCoordinator: ImportCoordinator())
     }
 

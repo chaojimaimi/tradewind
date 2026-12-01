@@ -79,6 +79,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let connectionsStore: ConnectionsStore
     /// 代理守护 toast 模型（批④ §2.3）：窗口打开期轮询 HijackEvents，关闭即停
     private let guardModel: GuardModel
+    /// Sparkle 更新服务（批⑨ P1-3）：App 层进程级单例透传，窗口与关于页都只消费、
+    /// 绝不自建。WHY internal 非 private：单测断言窗口与 App 层同源（=== 锁点）。
+    let updateService: UpdateService
     /// tradewind:// 导入协调器（批④ §2.3）：pendingURL 驱动订阅页确认 alert
     private let importCoordinator: ImportCoordinator
     /// 定向 pane 协调器（批⑧ §2.6）：showSettings(target:) 置位 pendingPane，视图消费。
@@ -88,14 +91,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     /// 生产由 App 层注入与 SettingsModel 同源的桥（§11.2-10 架构契约"壳只消费
     /// 机器可读输出"不变）+ 壳级 TrafficStore；单测显式装配（WHY 无默认值：
     /// @MainActor init 的默认参数在非隔离调用点求值，v5 模式下直接编译错误）。
+    /// updateService（批⑨ P1-3）必填：App 层进程级单例，测试注入 startsUpdater:false。
     init(model: SettingsModel, subsModel: SubsModel, traffic: TrafficStore,
          connectionsStore: ConnectionsStore, guardModel: GuardModel,
-         importCoordinator: ImportCoordinator) {
+         updateService: UpdateService, importCoordinator: ImportCoordinator) {
         self.model = model
         self.subsModel = subsModel
         self.traffic = traffic
         self.connectionsStore = connectionsStore
         self.guardModel = guardModel
+        self.updateService = updateService
         self.importCoordinator = importCoordinator
         let window = NSWindow(
             contentRect: NSRect(origin: .zero, size: Self.windowSize),
@@ -113,6 +118,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window.contentView = NSHostingView(rootView: ShellSettingsView(
             model: model, subsModel: subsModel, traffic: traffic,
             connectionsStore: connectionsStore, guardModel: guardModel,
+            updateService: updateService,
             importCoordinator: importCoordinator,
             paneCoordinator: paneCoordinator))
         super.init(window: window)
@@ -183,6 +189,9 @@ struct ShellSettingsView: View {
     let connectionsStore: ConnectionsStore
     /// 代理守护 toast 模型（批④ §2.3；App 注入与窗口层生命周期配对）
     let guardModel: GuardModel
+    /// Sparkle 更新服务（批⑨ P1-3；App 层进程级单例透传，关于页只消费）。
+    /// WHY plain let：观察面在 AboutPane 的 @ObservedObject，壳层不订阅免整窗重渲染。
+    let updateService: UpdateService
     /// tradewind:// 导入协调器（批④ §2.3；App 注入，订阅页据此挂确认 alert）。
     /// WHY ObservedObject（code-reviewer P1-2）：窗口 orderOut 保活且 selection
     /// 跨开关窗持久——用户上次停在非订阅页时收到 URL 事件，alert（只挂在订阅页）
@@ -243,7 +252,7 @@ struct ShellSettingsView: View {
             case .general: GeneralPane(model: model, subsModel: subsModel,
                                        proxyModeModel: proxyModeModel)
             case .enhance: EnhancePane(profileName: model.currentProfileName, model: enhanceModel)
-            case .about: AboutPane(model: model)
+            case .about: AboutPane(model: model, updateService: updateService)
             }
         }
     }

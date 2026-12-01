@@ -59,10 +59,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             forEventClass: AEEventClass(kInternetEventClass),
             andEventID: AEEventID(kAEGetURL))
     }
+    /// Sparkle 更新服务（批⑨ P1-3）：进程级单例——壳模式启动即创建，updater 与自动检查
+    /// 随进程常驻，不再依赖「关于」页挂载；安装器模式恒 nil。注入缝供单测（startsUpdater: false）。
+    private(set) var updateService: UpdateService?
+    /// UpdateService 构建注入缝（单测换 startsUpdater:false 实例并计数）；生产默认闭包
+    /// 是 Sources 内唯一零参构造点（startsUpdater=true，源码锁点见 UpdateServiceLifecycleTests）。
+    var updateServiceBuilder: () -> UpdateService = { UpdateService() }
     /// WHY 显式 Optional 懒创建而非 lazy var（§12 c2 评审 P3 定案）：保懒创建语义
     /// 且 applyAppearance 的 KVO 路径可安全触碰——Optional 链在窗口未创建时直接
     /// 短路，不会因切主题误触发整窗构建。
-    private var settingsWindow: SettingsWindowController?
+    /// WHY private(set)（批⑨ P1-3）：单测断言窗口与 App 层 updateService 同源（===）。
+    private(set) var settingsWindow: SettingsWindowController?
     /// 安装器模式标志（批⑦ §3.2，App 层持有；三条既有路径守卫读它分叉）。
     /// internal set 供单测直接置位驱动守卫分支。
     var installerMode = false
@@ -76,7 +83,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// 按原 lazy 闭包同参构造设置窗口（openSettings 唯一触发点）。
-    private func makeSettingsWindowIfNeeded() {
+    /// WHY internal（批⑨ P1-3）：单测直测「窗口消费 App 层 updateService 单例」。
+    /// updateService 兜底只在「窗口先于启动完成被打开」的角落触发（ensureUpdateService
+    /// 未及执行），且以 startsUpdater:false 显式构造——绝不因兜底再起第二个 updater（R9）。
+    func makeSettingsWindowIfNeeded() {
         guard settingsWindow == nil else { return }
         settingsWindow = SettingsWindowController(
             model: SettingsModel(bridge: settingsBridge),
@@ -84,7 +94,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             traffic: model.traffic,
             connectionsStore: connectionsStore,
             guardModel: guardModel,
+            updateService: updateService ?? UpdateService(startsUpdater: false),
             importCoordinator: importCoordinator)
+    }
+    /// 幂等装配进程级 updateService（批⑨ P1-3）：壳模式启动路径唯一调用（安装器早返回
+    /// 挡在前面）；重入/兜底路径短路，builder 恒只跑一次。
+    func ensureUpdateService() {
+        guard updateService == nil else { return }
+        updateService = updateServiceBuilder()
     }
     private var cancellables = Set<AnyCancellable>()
     /// 周期刷新（M2-plan §8：壳每次操作前探测；v0.4.6 起随 popover 开合变频）
@@ -98,6 +115,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // observeModel/observeShellPrefs/URL Scheme/状态项/热键/速率刷新/静默启动
         // 全部不执行（lazy model 全程不构建）；主菜单是唯一保留的既有装配项。
         if launchInstallerIfNeeded() { return }
+        ensureUpdateService() // 批⑨ P1-3：updater 随进程常驻（安装器模式已被上面早返回挡住）
         NSApp.setActivationPolicy(.accessory)
         popover.behavior = .transient // 系统行为：点击面板外自动收起
         // 设置…回调闭包注入（M3 批② c2）：popover 收起在 openSettings 内先行执行

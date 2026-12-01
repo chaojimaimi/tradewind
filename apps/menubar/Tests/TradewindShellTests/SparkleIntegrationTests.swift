@@ -27,6 +27,13 @@ import Testing
         // SUPublicEDKey：从 sparkle-eddsa-pub.txt 注入（缺失→警告跳过，构建不失败）
         #expect(buildSh.contains("<key>SUPublicEDKey</key>"))
         #expect(buildSh.contains("sparkle-eddsa-pub.txt"))
+        // 自动检查两键（批⑨ P1-3）：Sparkle 2 的 Info.plist 键钉进产物——自动检查默认开、
+        // 间隔 86400s=每日，与关于页「自动检查已启用（每日）」文案一致（updater 随进程
+        // 常驻后该文案不再失实）；用户 defaults 显式设置优先（Sparkle 语义，R10 不覆盖用户意图）。
+        // WHY 相邻行断言（code-reviewer P3-1）：裸 `<true/>` 在 LSUIElement 等处早已存在，
+        // 单独断言恒真——必须把键与值钉在一起才能抓到「键在值误写」。
+        #expect(buildSh.contains("<key>SUEnableAutomaticChecks</key>\n\t<true/>"))
+        #expect(buildSh.contains("<key>SUScheduledCheckInterval</key>\n\t<integer>86400</integer>"))
     }
 
     // MARK: UpdateService 装配（startsUpdater=false：不触网、不启动自动检查，F11）
@@ -42,9 +49,10 @@ import Testing
 
     @MainActor
     @Test func aboutPaneAcceptsInjectedUpdateService() {
-        // 按钮接线锁点：AboutPane 接受注入的 UpdateService（构造不崩）；
-        // 生产路径走默认 init 自管装配（updater 启动），视觉接线由目验清单覆盖
-        //（batch5 §7-3：点按走 Sparkle 标准窗）。
+        // 按钮接线锁点：AboutPane 的 updateService 必填注入（批⑨ P1-3 后唯一构造方式，
+        // 不再是「注入可选」——默认装配已删，装配点收敛到 App 层进程级单例经
+        // SettingsWindowController 透传）；测试注入 startsUpdater=false 实例
+        //（F11 壳测试不触网），视觉接线由目验清单覆盖（batch5 §7-3：点按走 Sparkle 标准窗）。
         let pane = AboutPane(model: SettingsModel(bridge: nil),
                              updateService: UpdateService(startsUpdater: false))
         _ = pane // 构造成功即装配面成立

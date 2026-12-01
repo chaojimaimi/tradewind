@@ -269,13 +269,15 @@ private let checkLineFull = #"{"checked_at":1700000100,"cli":{"current":"0.5.0-m
 
 @MainActor
 @Suite struct UpdateCenterPaneRoutingTests {
-    /// 装配单测公共入口（降级桥，SettingsTests.makeController 同款——无默认参数纪律）。
+    /// 装配单测公共入口（降级桥，SettingsTests.makeController 同款——无默认参数纪律；
+    /// 批⑨ P1-3 增必填 updateService，startsUpdater:false 不触网）。
     private static func makeController() -> SettingsWindowController {
         SettingsWindowController(model: SettingsModel(bridge: nil),
                                  subsModel: SubsModel(bridge: nil),
                                  traffic: TrafficStore(defaults: nil),
                                  connectionsStore: ConnectionsStore(bridge: nil),
                                  guardModel: GuardModel(bridge: nil),
+                                 updateService: UpdateService(startsUpdater: false),
                                  importCoordinator: ImportCoordinator())
     }
 
