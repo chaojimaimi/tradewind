@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -82,10 +83,22 @@ func Add(ctx context.Context, home paths.Home, src AddSource) error {
 	return ReloadIfRunning(ctx, home)
 }
 
+// maxSourceReadSize 是 add 本地文件路径的读入上限（33MiB 档 = Validate 的 32MiB
+// 闸门 + 余量，批⑩ P2-12）：io.LimitReader 把闸门前置到读入内存之前——截断后的
+// 超大文件仍会被 subscription.Validate 按体积显式拒绝（报错带明确数值）。
+const maxSourceReadSize = 33 << 20
+
 // loadSource 拉取 URL 或读取本地文件，并推导默认名称。
 func loadSource(ctx context.Context, src AddSource) (body []byte, url, name string, err error) {
 	if src.FilePath != "" {
-		body, err = os.ReadFile(src.FilePath)
+		f, err := os.Open(src.FilePath)
+		if err != nil {
+			return nil, "", "", fmt.Errorf("app: read file: %w", err)
+		}
+		defer f.Close()
+		// 批⑩ P2-12：无界 os.ReadFile 换 LimitReader 有界读——病态超大文件绝不
+		// 整体进内存（>33MiB 部分被截断，Validate 随后按 >32MiB 显式拒绝）
+		body, err = io.ReadAll(io.LimitReader(f, maxSourceReadSize))
 		if err != nil {
 			return nil, "", "", fmt.Errorf("app: read file: %w", err)
 		}

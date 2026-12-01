@@ -18,6 +18,26 @@ import (
 // subscriptionKeys 是订阅白名单键，按此顺序追加到模板之后（输出键序稳定）。
 var subscriptionKeys = []string{"proxies", "proxy-groups", "rules"}
 
+// 合成产物上限（批⑩ P2-12）：订阅节点 4096 上限（validate 层）× 增强链 append
+// 可叠加——产物级再闸一次，防注入叠加爆量直通内核。超现行机场数倍的宽松档，
+// 报错带明确数值（R12）。
+const (
+	maxSynthProxies = 4096
+	maxSynthGroups  = 512
+)
+
+// checkSynthLimits 校验合成产物的 proxies/proxy-groups 数量上限（增强链装配后、
+// 编码前调用）。
+func checkSynthLimits(root *yaml.Node) error {
+	if node, ok := mappingValue(root, "proxies"); ok && node.Kind == yaml.SequenceNode && len(node.Content) > maxSynthProxies {
+		return fmt.Errorf("synth: product proxies %d over limit %d (增强链叠加过大，请精简)", len(node.Content), maxSynthProxies)
+	}
+	if node, ok := mappingValue(root, "proxy-groups"); ok && node.Kind == yaml.SequenceNode && len(node.Content) > maxSynthGroups {
+		return fmt.Errorf("synth: product proxy-groups %d over limit %d (增强链叠加过大，请精简)", len(node.Content), maxSynthGroups)
+	}
+	return nil
+}
+
 // Injection 是运行时注入项：settings 覆盖一切 + secret。
 type Injection struct {
 	Settings store.Settings
@@ -78,6 +98,11 @@ func Synth(subscription []byte, inj Injection, enh *Enhance) ([]byte, error) {
 	if inj.Settings.TunEnabled {
 		setMappingValue(root, "tun", TunBlockNode())
 		setMappingValue(root, "dns", dnsBlockNode())
+	}
+
+	// 合成产物上限闸门（批⑩ P2-12）：装配完成后、编码前终检
+	if err := checkSynthLimits(root); err != nil {
+		return nil, err
 	}
 
 	var buf bytes.Buffer

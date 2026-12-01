@@ -68,8 +68,14 @@ func enhanceSlotPath(home paths.Home, slot, uid string) (string, string, error) 
 	}
 }
 
+// enhanceSlotMaxBytes 是增强链单槽文件的体积上限（1MiB，批⑩ P2-12，F11）：槽是
+// 用户手写/粘贴的注入面，1MiB 已远超合法增强层（R12 宽松档）——病态输入在读入
+// 后、进合成链前显式拒绝，报错带明确数值。
+const enhanceSlotMaxBytes = 1 << 20
+
 // loadEnhanceLayers 读增强链槽文件（缺文件=槽空转；uid 为 current 订阅 uid）。
 // 供 Synthesize 与语义校验候选合成共用（F4 唯一挂点经由 app.Synthesize）。
+// 单槽文件 >1MiB → 显式错误（批⑩ P2-12：不直通 yaml.Unmarshal/内核）。
 func loadEnhanceLayers(home paths.Home, uid string) (*synth.Enhance, error) {
 	enh := &synth.Enhance{}
 	read := func(path string, dst *[]byte) error {
@@ -79,6 +85,9 @@ func loadEnhanceLayers(home paths.Home, uid string) (*synth.Enhance, error) {
 		}
 		if err != nil {
 			return fmt.Errorf("app: read enhance %s: %w", path, err)
+		}
+		if len(data) > enhanceSlotMaxBytes {
+			return fmt.Errorf("app: enhance slot file too large: %d bytes > %d limit", len(data), enhanceSlotMaxBytes)
 		}
 		*dst = data
 		return nil
