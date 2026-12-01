@@ -20,6 +20,54 @@ type StartOptions struct {
 	ApplySysProxy bool
 }
 
+// daemonLockWait 是 start 进程侧持久化段取 mutation.lock 的有界等待上限
+// （= AcquireMutationLock 的 mutationWait 35s；变量缝供测试缩短验证取锁失败策略）。
+var daemonLockWait = mutationWait
+
+// acquireDaemonLock 是 start 进程侧（postHandshake 持久化段 / cleanupResidues /
+// 两条关停序列持久化段）的 mutation.lock 获取 helper，= AcquireMutationLock 的
+// 有界等待（daemonLockWait，默认 35s）。
+// 禁嵌套规则（批⑩ F2/R1）：flock 嵌套语义 = LOCK_NB + 100ms 轮询 → 35s 自旋后
+// 假报 busy（TryAcquireMutationLock 则立即 ErrMutationBusy）。因此锁只在调用层加、
+// 被调函数保持无锁：已持锁路径（CLI 编排 subs/use/update/add/settings/enhance、
+// watcher tick 的 TryAcquire、调度轮 autoUpdateRound、tunOnWith/tunOffWith 锁区、
+// saveUpdatesState）绝不再进本 helper，也不得调用会取锁的函数。
+func acquireDaemonLock(home paths.Home) (*MutationLock, error) {
+	return acquireMutationLockFor(home, daemonLockWait)
+}
+
+// acquireDaemonLockWarn 取锁失败（35s 超时/打开失败）→ 打印警告并返回 nil——调用方
+// 无锁继续执行持久化段。硬性策略（batch10-plan §2.1 v1.2）：持久化段的还原/清理
+// 绝不因取锁失败而跳过（无锁继续与批⑩前行为等价，不劣化），绝不 return。
+func acquireDaemonLockWarn(home paths.Home) *MutationLock {
+	lock, err := acquireDaemonLock(home)
+	if err != nil {
+		fmt.Printf("warning: proceeding without mutation lock: %v\n", err)
+		return nil
+	}
+	return lock
+}
+
+// startBackgroundLoops 拉起 start 的两个后台尽力而为环（调度器 + 代理守护）并返回
+// 统一收敛闭包（批⑩ c2：watcher+scheduler 双收敛）。闭包先取消调度 ctx 并等待
+// 调度轮退出（取消使在途 fetch 的 HTTP 即断、round 快速收尾——R14），再收敛守护；
+// 信号 / giveup / ctx.Done 三条关停路径经 waitLoop 既有参数共用本闭包，两条关停
+// 序列（shutdownSequence/shutdownSequenceTun）函数体零改动。
+func startBackgroundLoops(ctx context.Context, home paths.Home) func() {
+	schedulerCtx, cancelScheduler := context.WithCancel(ctx)
+	var schedulerWG sync.WaitGroup
+	startScheduler(schedulerCtx, home, &schedulerWG)
+	watcherCtx, cancelWatcher := context.WithCancel(ctx)
+	var watcherWG sync.WaitGroup
+	startWatcher(watcherCtx, home, &watcherWG)
+	return func() {
+		cancelScheduler()
+		schedulerWG.Wait()
+		cancelWatcher()
+		watcherWG.Wait()
+	}
+}
+
 // Run 执行 start 全流程（M0-plan §5.1），阻塞至信号或内核彻底失活。
 // 返回 nil 表示信号触发的优雅退出或幂等命中"已在运行"（v0.4.12）；返回错误表示失败
 // （内核 3 次重启耗尽等），两种路径都已完成完整还原（系统代理/内核/状态文件）。
@@ -94,21 +142,14 @@ func Run(ctx context.Context, home paths.Home, opts StartOptions) error {
 	}
 	// 日志清理（启动时一次，M2-plan §2.4）+ 后台调度器（30min tick，M2-plan §2.2）
 	// + 代理守护（30s tick，批④ §2.1）；三者失败均不阻断 start（尽力而为面）。
-	// watcher 收敛（评审二轮 P1-2）：waitLoop 两条关停路径的 fullShutdown 都发生在
-	// waitLoop 返回之前——收敛函数（cancel+WaitGroup.Wait）前移进两个调用点，
-	// 先收敛 watcher 再还原，杜绝守护与关停交错留 applied=false 死端口残留。
+	// 收敛闭包（批⑩ c2 扩展为 watcher+scheduler 双收敛）：waitLoop 两条关停路径的
+	// fullShutdown 都发生在 waitLoop 返回之前——先收敛调度器与守护（在途调度轮经
+	// ctx 取消快速收尾、释放 mutation.lock）再还原，杜绝后台环与关停持久化段交错。
 	if err := cleanupLogs(home); err != nil {
 		fmt.Printf("log cleanup: %v\n", err)
 	}
-	startScheduler(ctx, home)
-	watcherCtx, cancelWatcher := context.WithCancel(ctx)
-	var watcherWG sync.WaitGroup
-	startWatcher(watcherCtx, home, &watcherWG)
-	convergeWatcher := func() {
-		cancelWatcher()
-		watcherWG.Wait()
-	}
-	err = waitLoop(ctx, home, mgr, generation, tun, convergeWatcher)
+	converge := startBackgroundLoops(ctx, home)
+	err = waitLoop(ctx, home, mgr, generation, tun, converge)
 	if gw != nil {
 		gw.close()
 	}
@@ -147,8 +188,17 @@ func postHandshake(ctx context.Context, home paths.Home, mgr *core.Manager, tunP
 			noteSysProxyApply() // grace 起点：watcher 30s 内不判抢改（防自家 Apply 误报）
 		}
 	}
+	// 批⑩ P2-7b 锁段（收窄）：applySysProxy 成功返回之后的 Load→改→SaveState 段持
+	// mutation.lock（与持锁调度轮 autoUpdateRound 的 SaveState 构成丢更新对）。上方
+	// applySysProxy 失败/PAC 降级分支天然在锁段开始之前，无需处置。段内失败分支
+	// 分写：先显式 Release 再 earlyFailureShutdown——禁 defer（early-return 路径持锁
+	// 进 fullShutdown，其持久化段再取锁 = 同进程嵌套 → LOCK_NB+轮询 35s 自旋假 busy）。
+	lock := acquireDaemonLockWarn(home)
 	st, err := store.LoadState(home)
 	if err != nil {
+		if lock != nil {
+			lock.Release()
+		}
 		_ = earlyFailureShutdown(home, mgr, settings.TunEnabled)
 		return 0, err
 	}
@@ -174,8 +224,14 @@ func postHandshake(ctx context.Context, home paths.Home, mgr *core.Manager, tunP
 		st.SysProxy.Applied = false
 	}
 	if err := store.SaveState(home, st); err != nil {
+		if lock != nil {
+			lock.Release()
+		}
 		_ = earlyFailureShutdown(home, mgr, settings.TunEnabled)
 		return 0, err
+	}
+	if lock != nil {
+		lock.Release() // 持久化段收口：版本读取与 ready 打印无需持锁
 	}
 	version, _ := core.NewClient(startFormSockPath(home, settings), store.ReadSecret(home)).Version(ctx)
 	ready := fmt.Sprintf("ready: core=%s pid=%d mixed=127.0.0.1:%d sysproxy=%v",

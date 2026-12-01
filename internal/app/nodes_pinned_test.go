@@ -122,6 +122,12 @@ func TestUnpinClearsPinned(t *testing.T) {
 	home3, cleanup3 := newStubCore(t, mux)
 	defer cleanup3()
 	seedIndex(t, home3, []store.ProxySelection{{Group: "auto", Node: "n", Pinned: true}})
+	// mutation.lock 预先就位（批⑩ P2-7b 起 Unpin 先取 mutation.lock）：目录置只读后
+	// O_CREAT 会先于索引保存失败，失败点须仍落在 clearSelectionPinned 的 SaveIndex
+	//（原断言语义=清 pinned 失败不静默）
+	if err := os.WriteFile(home3.MutationLockFile(), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Chmod(home3.String(), 0o555); err != nil {
 		t.Fatal(err)
 	}

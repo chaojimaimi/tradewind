@@ -86,6 +86,10 @@ func startCore(home paths.Home, secret string) (*core.Manager, error) {
 		SockPath:    home.SockFile(),
 		Secret:      secret,
 		LogPath:     home.LogFile(),
+		// 批⑩ P2-8（F8）：自愈 respawn（Monitor 内部）此前不回写 state.Core.PID——
+		// stale PID 会破坏 degradeRestartW 的 kill 判据（reload.go）与 cleanupResidues
+		// 的孤儿判定。TUN 形态不走此路（root pid 由服务记 core.pid）。
+		OnSpawned: func(pid int) { onCoreSpawned(home, pid) },
 	})
 	if err := mgr.Spawn(); err != nil {
 		return nil, err
@@ -102,6 +106,34 @@ func startCore(home paths.Home, secret string) (*core.Manager, error) {
 	return mgr, nil
 }
 
+// onCoreSpawned 每次 spawn 后回写 state.Core.PID（批⑩ P2-8，OnSpawned 钩子）：
+// LoadState → 仅用户态（TUN root pid 由服务记 core.pid）且 Desired==running 时写
+// → SaveState。TryAcquireMutationLock best-effort（R8）：忙（CLI 编排持锁）→ 跳过
+// 本次回写并留痕——绝不等待（同进程自旋 35s 的嵌套面不存在：与 CLI 写点无调用
+// 交集）；写失败仅留痕（respawn 回写是尽力而为面，postHandshake/start 的正常写点
+// 不经此路）。WHY 不用 AcquireMutationLock：钩子在 spawn 关键路径上，阻塞等锁会
+// 拖慢自愈。
+func onCoreSpawned(home paths.Home, pid int) {
+	lock, err := TryAcquireMutationLock(home)
+	if err != nil {
+		fmt.Printf("core: skip writing respawned pid %d to state (%v)\n", pid, err)
+		return
+	}
+	defer lock.Release()
+	st, err := store.LoadState(home)
+	if err != nil {
+		fmt.Printf("core: skip writing respawned pid %d to state: %v\n", pid, err)
+		return
+	}
+	if st.Core.Tun || st.Core.Desired != store.DesiredRunning {
+		return // 非 running 会话（start 早期/已停）无可归属的 PID 记录
+	}
+	st.Core.PID = pid
+	if err := store.SaveState(home, st); err != nil {
+		fmt.Printf("core: write respawned pid %d to state: %v\n", pid, err)
+	}
+}
+
 // fullShutdown 完整还原流程（M0-plan §5.1 步骤 10）：
 // 停机快照回写 → 还原系统代理 → 内核 SIGTERM（5s 后 SIGKILL）→ 移除 core.sock → desired=stopped。
 // generation 归属校验（M2-plan §2.3）：state 中代际与本实例不符 → 新实例已接管，
@@ -109,6 +141,8 @@ func startCore(home paths.Home, secret string) (*core.Manager, error) {
 // myGen=0 表示本进程尚未写入代际（start 早期失败路径，持 pidfile 锁期间无接管可能）→ 照常还原。
 // flock 释放由调用方 defer 完成。任何一步失败都不阻断后续步骤（合并报错）。
 func fullShutdown(home paths.Home, mgr *core.Manager, myGen int) error {
+	// generation 归属校验留锁外（批⑩ v1.3 钉死：只读；锁只包持久化段，防整段包锁
+	// 偏离最小锁段原则）
 	if myGen > 0 && !generationIsMine(home, myGen) {
 		fmt.Printf("shutdown: state taken over by newer instance (generation %d); skip restore, stop own core only\n",
 			stGeneration(home))
@@ -116,6 +150,15 @@ func fullShutdown(home paths.Home, mgr *core.Manager, myGen int) error {
 			return mgr.Stop()
 		}
 		return nil
+	}
+	// 批⑩ P2-7b（v1.2）：持久化段（快照→还原→停核→markStopped）包 mutation.lock——
+	// 此前无锁，与 CLI 编排/调度轮的 state 写点构成丢更新对。调用方契约：进入本函数
+	// 前后台环已收敛（Run 构造的双收敛闭包先于两条关停路径），残余竞争者最多让本段
+	// 等待秒级；mgr.Stop 的 5s 宽限在锁内可接受（同 tunStopServiceCore 10s 先例）。
+	// 取锁失败 → 警告后无锁继续：还原绝不跳过（v1.2 硬性策略）。
+	lock := acquireDaemonLockWarn(home)
+	if lock != nil {
+		defer lock.Release()
 	}
 	var errs []error
 	// 触发二（M1-plan §4.3）：内核仍在跑时快照当前选择；必须先于 mgr.Stop()，
@@ -194,6 +237,13 @@ func markStopped(home paths.Home) error {
 //
 // 注：残留 core.sock 无需处理——mihomo 在 listen 前 unlink 自清理。
 func cleanupResidues(home paths.Home) error {
+	// 批⑩ P2-7b：启动期清理段整段包 mutation.lock（还原/回收进程/SaveState 与 CLI
+	// 编排互斥）。启动期无同进程持锁者（调度器/守护尚未起跑，Run 只持 pidfile flock），
+	// defer 释放无嵌套面。取锁失败 → 警告后无锁继续（清理绝不跳过，v1.2 硬性策略）。
+	lock := acquireDaemonLockWarn(home)
+	if lock != nil {
+		defer lock.Release()
+	}
 	st, err := store.LoadState(home)
 	if err != nil {
 		return err

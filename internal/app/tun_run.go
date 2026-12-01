@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -200,8 +201,24 @@ func cleanupTunOrphan(pid int) error {
 	return nil
 }
 
-// tunHealthInterval 健康轮询周期（§2.1 分流 2：每 5s 探 core.sock；变量缝供测试缩短）。
-var tunHealthInterval = 5 * time.Second
+// tunHealthIntervalDefault 健康轮询周期默认值（§2.1 分流 2：每 5s 探 core.sock）。
+const tunHealthIntervalDefault = 5 * time.Second
+
+// tunHealthIntervalMillis 周期毫秒数（原子缝供测试缩短）。WHY 原子而非裸 var：
+// 轮询环由 waitLoopTun 拉起后只在 ctx 取消时退出，goroutine 可跨测试存活（无 join
+// 句柄），裸 var 的测试写点与遗留环的读点构成数据竞争（-race 实证：
+// TestRunTunBranchEndToEnd 遗留环 × TestWaitLoopTunHealthNotify 写点）；生产侧
+// 仅读、恒定不变，原子读零开销。
+var tunHealthIntervalMillis atomic.Int64
+
+func init() {
+	tunHealthIntervalMillis.Store(int64(tunHealthIntervalDefault / time.Millisecond))
+}
+
+// tunHealthInterval 当前健康轮询周期。
+func tunHealthInterval() time.Duration {
+	return time.Duration(tunHealthIntervalMillis.Load()) * time.Millisecond
+}
 
 // tunHealthLoop 服务健康轮询：失联连续 2 次（10s，覆盖服务端 1s 首退避重启窗口）
 // → osascript 通知一次/失联周期（恢复即复位）。WHY 只通知不自愈：自愈职责=服务端
@@ -212,7 +229,7 @@ func tunHealthLoop(ctx context.Context, home paths.Home) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(tunHealthInterval):
+		case <-time.After(tunHealthInterval()):
 		}
 		// 只在 TUN 形态的等待循环里启动，恒探代理入口（批⑥b §4.3）
 		if coreReachableAt(formSockPath(true, home), store.ReadSecret(home)) {
@@ -256,10 +273,18 @@ func waitLoopTun(ctx context.Context, home paths.Home, generation int, convergeW
 // 服务 stop → markStopped（Tun 清零=stopped 无形态残留，§3.4）。
 func shutdownSequenceTun(home paths.Home, generation int, convergeWatcher func()) error {
 	convergeWatcher()
+	// generation 归属校验留锁外（批⑩ v1.3 钉死：只读；锁只包持久化段）
 	if generation > 0 && !generationIsMine(home, generation) {
 		fmt.Printf("shutdown: state taken over by newer instance (generation %d); skip restore and service stop\n",
 			stGeneration(home))
 		return nil
+	}
+	// 批⑩ P2-7b（v1.2）：本内联持久化段是 fullShutdown 持久化段的独立拷贝，同样包
+	// mutation.lock。tunStopServiceCore 的 10s 超时在锁内可接受（同 mgr.Stop 5s 宽限
+	// 先例）。取锁失败 → 警告后无锁继续：还原绝不跳过（v1.2 硬性策略）。
+	lock := acquireDaemonLockWarn(home)
+	if lock != nil {
+		defer lock.Release()
 	}
 	var errs []error
 	if err := snapshotBeforeStop(home); err != nil {

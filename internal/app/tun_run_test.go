@@ -304,9 +304,9 @@ func TestWaitLoopTunHealthNotify(t *testing.T) {
 	notified := stubWatcherNotifier(t)
 	home := paths.Home(stubSocketDir(t)) // 无 sock = 失联
 	stubBrokerSockPath(t)                // 健康环恒探代理入口：桩路径无监听 = 失联
-	old := tunHealthInterval
-	tunHealthInterval = 30 * time.Millisecond
-	t.Cleanup(func() { tunHealthInterval = old })
+	old := tunHealthIntervalMillis.Load()
+	tunHealthIntervalMillis.Store(30) // 30ms（原子缝——遗留轮询环与写点的竞争经原子消除）
+	t.Cleanup(func() { tunHealthIntervalMillis.Store(old) })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})

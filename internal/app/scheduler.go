@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/chaojimaimi/tradewind/internal/paths"
@@ -20,15 +21,25 @@ const (
 	updateCheckInterval = 24 * time.Hour
 )
 
+// schedulerTickInterval 调度器 tick 周期（变量缝：测试缩短以触发在途轮——生产恒
+// schedulerInterval 30min）。
+var schedulerTickInterval = schedulerInterval
+
 // startScheduler 在 start 运行循环内拉起单 goroutine 调度器（ctx 取消即退出）。
-func startScheduler(ctx context.Context, home paths.Home) {
-	go schedulerLoop(ctx, home)
+// wg 由 Run 传入——关停收敛（批⑩ c2 convergeScheduler）经 cancel+Wait 先于
+// fullShutdown 等待调度轮退出，杜绝调度轮与关停持久化段交错。
+func startScheduler(ctx context.Context, home paths.Home, wg *sync.WaitGroup) {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		schedulerLoop(ctx, home)
+	}()
 }
 
 // schedulerLoop 巡检循环：每 tick 跑一轮自动更新；距上次日志清理满一天再清理。
 // 所有失败仅记日志——调度器是后台尽力而为面，绝不因自身错误拖垮 start。
 func schedulerLoop(ctx context.Context, home paths.Home) {
-	ticker := time.NewTicker(schedulerInterval)
+	ticker := time.NewTicker(schedulerTickInterval)
 	defer ticker.Stop()
 	lastCleanup := time.Now() // start 启动时已执行过一次（Run 内）
 	for {
@@ -95,6 +106,12 @@ func autoUpdateRound(ctx context.Context, home paths.Home) error {
 	}
 	fmt.Printf("scheduler: %d profile(s) fetched, %d changed\n", processed, changed)
 	if changed == 0 {
+		return nil
+	}
+	// 关停收敛（批⑩ c2/R14）：ctx 已取消（信号/giveup 收敛中，convergeScheduler 已在
+	// 等待本轮退出）→ 到此快速收尾，绝不下游 ReloadIfRunning——取消后的 PUT 必败且会
+	// 误触 degrade 重启（杀核）与关停序列互踩。
+	if ctx.Err() != nil {
 		return nil
 	}
 	return ReloadIfRunning(ctx, home)

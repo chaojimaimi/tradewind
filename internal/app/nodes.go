@@ -63,6 +63,14 @@ func Select(ctx context.Context, home paths.Home, group, node string) error {
 	if group == "" || node == "" {
 		return errors.New("app: usage: tradewind select <group> <node>")
 	}
+	// 批⑩ P2-7b（F2 nodes/mode 补列）：本函数的 LoadIndex→改→SaveIndex 与持锁调度轮
+	// （autoUpdateRound）构成丢更新对——cmd 编排层持 mutation.lock 覆盖全程（内核 PUT
+	// 有界秒级，一并覆盖）。本函数仅 CLI 独立子命令直达，无既有持锁调用方，无嵌套面。
+	lock, err := AcquireMutationLock(home)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
 	if err := requireCore(home); err != nil {
 		return err
 	}
@@ -100,6 +108,14 @@ func Unpin(ctx context.Context, home paths.Home, group string) error {
 	if group == "" {
 		return errors.New("app: usage: tradewind unpin <group>")
 	}
+	// 批⑩ P2-7b（F2 nodes/mode 补列）：clearSelectionPinned 的 LoadIndex→改→SaveIndex
+	// 与持锁调度轮构成丢更新对——cmd 编排层持锁覆盖全程；clearSelectionPinned 仅本
+	// 函数调用（编排层加锁即覆盖），无嵌套面。
+	lock, err := AcquireMutationLock(home)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
 	if err := requireCore(home); err != nil {
 		return err
 	}

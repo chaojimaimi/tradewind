@@ -33,6 +33,14 @@ func switchMode(ctx context.Context, home paths.Home, settings store.Settings, m
 	if !validMode(mode) {
 		return fmt.Errorf("app: invalid mode %q (valid: %s)", mode, strings.Join(validModes, "|"))
 	}
+	// 批⑩ P2-7b（F2 mode 补列）：SaveSettings + 重合成（runtime.yaml 落盘）与持锁
+	// 调度轮/CLI 编排无互斥会交错——cmd 编排层持 mutation.lock 覆盖三步全程。本函数
+	// 仅 Mode 直达（无既有持锁调用方），无嵌套面；非法枚举在取锁前拒绝。
+	lock, err := AcquireMutationLock(home)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
 	settings.Mode = mode
 	if err := store.SaveSettings(home, settings); err != nil {
 		return err
