@@ -39,6 +39,8 @@ func TestApplyCommandsSequence(t *testing.T) {
 		{"-setsecurewebproxy", "Wi-Fi", "127.0.0.1", "7897"},
 		{"-setsocksfirewallproxy", "Wi-Fi", "127.0.0.1", "7897"},
 		{"-setproxybypassdomains", "Wi-Fi", "127.0.0.1", "localhost", "*.local", "169.254/16"},
+		// 批⑩ P2-5：manual 会话期望态=autoproxy off（无条件幂等追加，重放路径同源）
+		{"-setautoproxystate", "Wi-Fi", "off"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %#v, want %#v", got, want)
@@ -73,6 +75,8 @@ func TestRestoreCommandsEnabledCorpProxy(t *testing.T) {
 		{"-setsecurewebproxy", "Wi-Fi", "corp.proxy", "8080"},
 		{"-setsocksfirewallproxystate", "Wi-Fi", "off"},
 		{"-setproxybypassdomains", "Wi-Fi", "*.local", "169.254/16"},
+		// 批⑩ P2-5 决策表 manual 分支：零值备份 → 幂等"保持 off"
+		{"-setautoproxystate", "Wi-Fi", "off"},
 	}
 	if !reflect.DeepEqual(got, wantSeq) {
 		t.Fatalf("got %#v, want %#v", got, wantSeq)
@@ -80,21 +84,57 @@ func TestRestoreCommandsEnabledCorpProxy(t *testing.T) {
 }
 
 func TestRestoreCommandsLegacyBackupNoAutoproxyCommands(t *testing.T) {
-	// 金标准锚（批④纪律 9）：旧备份（无 auto_proxy/无 Form）Restore 零 autoproxy 扰动——
-	// form=manual/空（legacy 视为 manual）下不出现任何 autoproxy 命令
-	for _, form := range []string{"", FormManual} {
-		got := RestoreCommands(store.ServiceBackup{
-			Service: "Wi-Fi",
-			Web:     store.ProxyState{Enabled: true, Server: "127.0.0.1", Port: 7897},
-			Secure:  store.ProxyState{},
-			Socks:   store.ProxyState{},
-			Bypass:  []string{},
-		}, form)
-		for _, c := range got {
-			if c[0] == "-setautoproxyurl" || c[0] == "-setautoproxystate" {
-				t.Fatalf("form=%q: legacy backup must not touch autoproxy; got %#v", form, got)
-			}
+	// 金标准锚（批④纪律 9）：旧备份（无 auto_proxy/无 Form=空串）Restore 零 autoproxy
+	// 扰动。批⑩ P2-5 起 manual 形态不再属于 legacy 面：会话期望态=autoproxy off，
+	// 零值备份补一条幂等 off（绝不写 URL——URL 是载荷，零值备份无 URL 可还）
+	backup := store.ServiceBackup{
+		Service: "Wi-Fi",
+		Web:     store.ProxyState{Enabled: true, Server: "127.0.0.1", Port: 7897},
+		Secure:  store.ProxyState{},
+		Socks:   store.ProxyState{},
+		Bypass:  []string{},
+	}
+	got := RestoreCommands(backup, "")
+	for _, c := range got {
+		if c[0] == "-setautoproxyurl" || c[0] == "-setautoproxystate" {
+			t.Fatalf("legacy form must not touch autoproxy; got %#v", got)
 		}
+	}
+	got = RestoreCommands(backup, FormManual)
+	for _, c := range got {
+		if c[0] == "-setautoproxyurl" {
+			t.Fatalf("zero backup must not write autoproxy URL: %#v", got)
+		}
+	}
+	last := got[len(got)-1]
+	if last[0] != "-setautoproxystate" || last[2] != "off" {
+		t.Fatalf("manual form must end with idempotent autoproxy off: %#v", got)
+	}
+}
+
+// TestRestoreCommandsManualFormRestoresEnabledBackup 批⑩ P2-5 决策表 manual 分支：
+// 备份含启用的自备 PAC（AutoEnabled=true）→ URL 恒写回 + 开关跟随备份 on
+// （与 pac 分支共用同一决策函数；会话期间自备 PAC 被暂停，off 时精确还原）。
+func TestRestoreCommandsManualFormRestoresEnabledBackup(t *testing.T) {
+	backup := store.ServiceBackup{
+		Service:   "Wi-Fi",
+		Web:       store.ProxyState{},
+		Secure:    store.ProxyState{},
+		Socks:     store.ProxyState{},
+		Bypass:    []string{},
+		AutoProxy: store.AutoProxyState{URL: "http://old.example/pac", Enabled: true},
+	}
+	got := RestoreCommands(backup, FormManual)
+	want := [][]string{
+		{"-setwebproxystate", "Wi-Fi", "off"},
+		{"-setsecurewebproxystate", "Wi-Fi", "off"},
+		{"-setsocksfirewallproxystate", "Wi-Fi", "off"},
+		{"-setproxybypassdomains", "Wi-Fi", "Empty"},
+		{"-setautoproxyurl", "Wi-Fi", "http://old.example/pac"},
+		{"-setautoproxystate", "Wi-Fi", "on"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v, want %#v", got, want)
 	}
 }
 
@@ -215,12 +255,12 @@ func TestApplyAndRestoreViaFakeRunner(t *testing.T) {
 	if err := Apply(fr, svcs, "127.0.0.1", 17890, appliedBypass); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
-	// 2 服务 x 4 命令
+	// 2 服务 x 5 命令（批⑩ P2-5：三项 + bypass + autoproxy off）
 	if len(fr.ran("-setwebproxy")) != 2 {
 		t.Fatalf("setwebproxy commands = %#v", fr.ran("-setwebproxy"))
 	}
-	if len(fr.commands) != len(svcs)*4 {
-		t.Fatalf("total commands = %d, want %d", len(fr.commands), len(svcs)*4)
+	if len(fr.commands) != len(svcs)*5 {
+		t.Fatalf("total commands = %d, want %d", len(fr.commands), len(svcs)*5)
 	}
 
 	fr2 := &fakeRunner{}
@@ -239,6 +279,7 @@ func TestApplyAndRestoreViaFakeRunner(t *testing.T) {
 		{"-setsecurewebproxy", "Wi-Fi", "corp.proxy", "8080"},
 		{"-setsocksfirewallproxystate", "Wi-Fi", "off"},
 		{"-setproxybypassdomains", "Wi-Fi", "Empty"},
+		{"-setautoproxystate", "Wi-Fi", "off"},
 	}
 	if !reflect.DeepEqual(fr2.commands, want) {
 		t.Fatalf("restore commands = %#v, want %#v", fr2.commands, want)

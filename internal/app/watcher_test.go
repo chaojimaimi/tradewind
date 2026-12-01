@@ -286,7 +286,10 @@ func TestWatcherPACHijackMatrix(t *testing.T) {
 }
 
 // TestWatcherLegacyFormTreatedAsManual legacy 备份（Form 空）按 manual 检测/恢复
-// ——恢复写手工三项，绝不写 autoproxy 命令（旧备份零扰动锚）。
+// ——恢复写手工三项。批⑩ P2-5 起 manual 会话期望态含 autoproxy off，恢复重放
+// 无条件追加 off（legacy 会话与 manual 会话同一期望态，v1.2 detect/restore 对称）；
+// 但绝不写 autoproxy URL（Restore 决策表对 form="" 真 legacy 备份零 URL 扰动的锚
+// 在 sysproxy 包）。
 func TestWatcherLegacyFormTreatedAsManual(t *testing.T) {
 	resetLastApply(t)
 	stubWatcherNotifier(t)
@@ -296,19 +299,20 @@ func TestWatcherLegacyFormTreatedAsManual(t *testing.T) {
 	if err := w.tick(); err != nil {
 		t.Fatalf("tick: %v", err)
 	}
+	var hasSetWeb, hasOff bool
 	for _, c := range fake.calls {
-		if c[0] == "-setautoproxyurl" || c[0] == "-setautoproxystate" {
-			t.Fatalf("legacy form restore must not touch autoproxy: %v", c)
+		if c[0] == "-setautoproxyurl" {
+			t.Fatalf("restore must never write autoproxy URL: %v", c)
 		}
-	}
-	var hasSetWeb bool
-	for _, c := range fake.calls {
 		if c[0] == "-setwebproxy" && c[2] == "127.0.0.1" {
 			hasSetWeb = true
 		}
+		if c[0] == "-setautoproxystate" && c[2] == "off" {
+			hasOff = true
+		}
 	}
-	if !hasSetWeb {
-		t.Fatalf("legacy restore must replay manual commands; calls %v", fake.calls)
+	if !hasSetWeb || !hasOff {
+		t.Fatalf("legacy restore must replay manual commands + expected-state off; calls %v", fake.calls)
 	}
 }
 

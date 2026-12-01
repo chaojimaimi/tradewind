@@ -147,8 +147,9 @@ func (w *watcher) tunWatch(reachable bool) {
 }
 
 // detect 按会话 Form 分流检测期望态（批④ §2.1）：
-//   - 手工：备份各服务三项 get == 期望（127.0.0.1:mixed_port + enabled=true）且
-//     bypass == 生效 bypass；
+//   - 手工：备份各服务三项 get == 期望（127.0.0.1:mixed_port + enabled=true）、
+//     bypass == 生效 bypass，且 autoproxy == off（会话期望态，批⑩ P2-5——外部把
+//     自备 PAC 打开即并存劫持，无论 URL 指向哪）；
 //   - PAC：-getautoproxyurl == 期望 URL（生效 gateway_port）且 autoproxy enabled。
 //
 // 任一不符 = 被抢改。误报面：用户经系统设置手工改代理——这正是要恢复的对象（DESIGN #19）。
@@ -197,6 +198,18 @@ func (w *watcher) detect(st store.State, settings store.Settings, form string) (
 			return false, err
 		}
 		if got := sysproxy.ParseBypassDomains(out); !equalStrings(got, wantBypass) {
+			return true, nil
+		}
+		// manual 会话期望态含 autoproxy off（批⑩ P2-5）：外部把它打开（无论 URL
+		// 指向哪）即劫持；off（含机器本无自动代理）= 干净。与 ApplyCommands 的
+		// 无条件 off 追加构成 detect/restore 对称（v1.2：备份 off 的会话无劫持循环）
+		out, err = w.runner.Run("-getautoproxyurl", b.Service)
+		if err != nil {
+			return false, err
+		}
+		if _, enabled, err := sysproxy.ParseAutoProxyState(out); err != nil {
+			return false, err
+		} else if enabled {
 			return true, nil
 		}
 	}

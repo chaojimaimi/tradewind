@@ -21,6 +21,11 @@ func EffectiveBypass(custom []string) []string {
 }
 
 // ApplyCommands 生成把服务代理写入 host:port + bypass 的命令序列（纯函数，便于单测）。
+// 批⑩ P2-5：manual 会话期望态=autoproxy off——末尾无条件追加 -setautoproxystate off
+// （幂等写；自备 PAC 在会话期间暂停、备份精确还原。watcher 重放/retarget 复用本
+// 序列，即可把外部误开的 autoproxy 带回 off，与 detect 期望态对称）。
+// WPAD 边界：-setautoproxystate 只管 PAC 自动代理，不管 Auto Proxy Discovery
+// （WPAD）——WPAD 并存不在本修复面（发版说明如实声明）。
 func ApplyCommands(svc, host string, port int, bypass []string) [][]string {
 	portStr := strconv.Itoa(port)
 	cmds := [][]string{
@@ -29,7 +34,7 @@ func ApplyCommands(svc, host string, port int, bypass []string) [][]string {
 		{"-setsocksfirewallproxy", svc, host, portStr},
 	}
 	cmds = append(cmds, bypassCommands(svc, bypass))
-	return cmds
+	return append(cmds, []string{"-setautoproxystate", svc, "off"})
 }
 
 // ApplyPACCommands 生成把服务切到 PAC 自动代理的命令序列（纯函数）。
@@ -45,16 +50,18 @@ func ApplyPACCommands(svc, pacURL string, bypass []string) [][]string {
 	return cmds
 }
 
-// autoproxyRestoreCommands 按 Restore 决策表（批④ §3.3 终审定稿）生成 autoproxy
-// 还原段：仅 form=pac 时有命令——
-//   - 备份 AutoProxy 非零（URL 非空）→ 按备份精确恢复：URL 恒写回、开关跟随备份
-//     Enabled（`URL: x / Enabled: No` 是真实常见 macOS 态，强行 on 会把用户已关的
-//     autoproxy 打开指向旧 PAC，违背"按备份精确还原"不变量）；
-//   - 备份零值 → setautoproxystate off（取舍声明保留：机器本无自动代理，写 off 幂等）。
+// autoproxyRestoreCommands 按 Restore 决策表（批④ §3.3 终审定稿 + 批⑩ P2-5 补
+// manual 分支，两形态共用同一决策函数）生成 autoproxy 还原段——
+//   - form=pac/manual：备份 AutoProxy 非零（URL 非空）→ 按备份精确恢复：URL 恒写回、
+//     开关跟随备份 Enabled（`URL: x / Enabled: No` 是真实常见 macOS 态，强行 on 会把
+//     用户已关的 autoproxy 打开指向旧 PAC，违背"按备份精确还原"不变量）；
+//   - 备份零值 → setautoproxystate off（幂等"保持 off"：manual 会话的 Apply 已把
+//     autoproxy 关掉，零值备份写 off 是同一取舍先例的延续）。
 //
-// form=manual/空（legacy 备份）→ 恒零 autoproxy 命令（旧备份零回归锚）。
+// form=""（legacy 备份，批④前无 auto_proxy 键）→ 恒零 autoproxy 命令（旧备份零回归锚）。
+// WPAD 边界：本决策表只管 PAC 自动代理；Auto Proxy Discovery（WPAD）不在还原面。
 func autoproxyRestoreCommands(b store.ServiceBackup, form string) [][]string {
-	if form != FormPAC {
+	if form != FormPAC && form != FormManual {
 		return nil
 	}
 	if b.AutoProxy.URL != "" {
@@ -72,8 +79,8 @@ func autoproxyRestoreCommands(b store.ServiceBackup, form string) [][]string {
 
 // RestoreCommands 生成把服务恢复到备份状态的命令序列（纯函数）。
 // 语义（M0-plan §3.3）：逐 service 恢复 enabled/server/port/bypass 到备份值——不是简单全部关掉。
-// form 是会话写入形态（SysProxyState.Form；""=legacy 视为 manual），仅 pac 形态
-// 追加 autoproxy 还原段（决策表见 autoproxyRestoreCommands）。
+// form 是会话写入形态（SysProxyState.Form；""=legacy 零扰动），pac/manual 形态追加
+// autoproxy 还原段（决策表见 autoproxyRestoreCommands）。
 func RestoreCommands(b store.ServiceBackup, form string) [][]string {
 	var cmds [][]string
 	// 每项代理：先恢复 server/port（networksetup 的 set 会顺带启用），备份为禁用再关闭
@@ -106,8 +113,9 @@ func bypassCommands(svc string, bypass []string) []string {
 	return append(args, bypass...)
 }
 
-// Apply 对各服务写入 host:port 手工三项代理 + bypass（生效值由调用方传入——
-// 批④参数化：watcher 恢复/retarget 用 settings 生效值，非写死常量）。
+// Apply 对各服务写入 host:port 手工三项代理 + bypass + 会话期望态 autoproxy off
+// （生效值由调用方传入——批④参数化：watcher 恢复/retarget 用 settings 生效值，
+// 非写死常量；批⑩ P2-5：off 追加见 ApplyCommands）。
 // 调用方必须已完成 Snapshot 备份并落盘。
 func Apply(r Runner, services []string, host string, port int, bypass []string) error {
 	for _, svc := range services {

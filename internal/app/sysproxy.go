@@ -148,8 +148,16 @@ func applySysProxyRunner(home paths.Home, port int, runner sysproxy.Runner, form
 		applyErr = sysproxy.Apply(runner, svcs, "127.0.0.1", port, bypass)
 	}
 	if applyErr != nil {
-		// 写入失败立即回滚备份，绝不留下半应用状态（回滚按本会话 form 分流 autoproxy 段）
-		_ = sysproxy.Restore(runner, backups, form)
+		// 写入失败立即回滚备份（回滚按本会话 form 分流 autoproxy 段）；回滚结果
+		// 不再忽略（批⑩ P2-4）：无条件 applied=false 会让「Restore 也失败」的残留
+		// 变成死残留——cleanupResidues 只认 applied、watcher applied=false 早退，
+		// 都不再收敛
+		if restoreErr := sysproxy.Restore(runner, backups, form); restoreErr != nil {
+			// Restore 也失败：保持 applied=true（备份仍在盘上，残留可判定可收敛）
+			// ——watcher 下一 tick 按劫持恢复收敛，下次启动 cleanupResidues 兜底
+			_ = store.SaveState(home, st) // 残留态显式落盘（applied=true）
+			return nil, fmt.Errorf("app: apply sysproxy: %w; 回滚还原也失败，系统代理可能残留半应用态（备份已保留，代理守护或下次启动会自动收敛）: %w", applyErr, restoreErr)
+		}
 		st.SysProxy.Applied = false
 		_ = store.SaveState(home, st)
 		return nil, fmt.Errorf("app: apply sysproxy: %w (networksetup 需要管理员权限)", applyErr)
