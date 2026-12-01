@@ -150,14 +150,29 @@ final class EnhanceModel: ObservableObject {
     // MARK: 私有
 
     /// 逐槽探测刷新（写后权威态；单槽失败静默保留旧值——写本身已成功）。
+    /// 批⑪ c10（P11）：四槽并发探测（旧实现串行 = 每次进页 4 个 CLI 进程排队；
+    /// TaskGroup 聚合后一次赋值 @Published）。聚合在 MainActor（withTaskGroup 体
+    /// 沿调用方隔离）——slots 旧值读取无竞争。
     private func refreshSlots() async {
         guard let bridge else { return }
         var next: [EnhanceSlot: SlotStatus] = [:]
-        for slot in EnhanceSlot.allCases {
-            if let report = try? await bridge.enhanceShow(slot: slot.rawValue) {
-                next[slot] = SlotStatus(exists: report.exists, content: report.content ?? "")
-            } else if let old = slots[slot] {
-                next[slot] = old
+        await withTaskGroup(of: (EnhanceSlot, SlotStatus?).self) { group in
+            for slot in EnhanceSlot.allCases {
+                group.addTask {
+                    // bridge 只被读取（非隔离方法自身线程安全）；v5 语言模式下捕获
+                    // 非隔离类引用不构成数据面（enhanceShow 走 runner detached 任务）
+                    guard let report = try? await bridge.enhanceShow(slot: slot.rawValue) else {
+                        return (slot, nil) // 单槽失败：nil 哨兵 → 聚合侧保留旧值
+                    }
+                    return (slot, SlotStatus(exists: report.exists, content: report.content ?? ""))
+                }
+            }
+            for await (slot, status) in group {
+                if let status {
+                    next[slot] = status
+                } else if let old = slots[slot] {
+                    next[slot] = old
+                }
             }
         }
         slots = next

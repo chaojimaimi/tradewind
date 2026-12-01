@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Testing
 @testable import TradewindKit
@@ -147,7 +148,8 @@ final class StubURLProtocol: URLProtocol {
     /// Selector 出口落嵌套组=自动、落节点=手动；URLTest 看 fixed 字段
     @Test func modeBadgeFollowsExitSemantics() {
         func node(_ name: String, delay: Int? = nil, isGroup: Bool = false) -> ProxyGroup.Node {
-            .init(id: name, name: name, delay: delay, isGroup: isGroup)
+            .init(id: name, name: name, delay: delay, isGroup: isGroup,
+                  flag: CountryFlag.flag(for: name))
         }
         // Selector：出口=嵌套组 → 自动；出口=节点 → 手动
         let selectorToGroup = ProxyGroup(id: "Proxy", name: "Proxy", type: "Selector",
@@ -573,5 +575,202 @@ final class StubURLProtocol: URLProtocol {
         await model.toggleFromHotkey()
         #expect(model.toast != nil)
         #expect(fake.calls == [["status", "--json"]]) // 仅探测，无启停调用
+    }
+
+    // MARK: 批⑪ c7：refresh 合流 / 相等短路 / 收起态跳过
+
+    /// 合流（T12）：并发 3 个 refresh() → status 只执行 1 次（旧实现红：3 条并发
+    /// 探测，脚本仅 1 条应答后两者降级）。组数据仍完整落地（等待者复用首飞结果）。
+    @Test func concurrentRefreshesCoalesceIntoSingleStatusCall() async {
+        StubURLProtocol.handler = { _ in (200, Self.proxiesJSON) }
+        let fake = FakeRunner([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        let model = PanelModel(bridge: CoreBridge(runner: fake), session: StubURLProtocol.install())
+        async let r1: Void = model.refresh()
+        async let r2: Void = model.refresh()
+        async let r3: Void = model.refresh()
+        _ = await (r1, r2, r3)
+        let statusCalls = fake.calls.filter { $0 == ["status", "--json"] }
+        #expect(statusCalls.count == 1)
+        #expect(!model.groups.isEmpty)
+        #expect(!model.degraded)
+    }
+
+    /// 相等短路（T12）：连续两次相同 report → $report 只发 1 次（初值 nil 之外），
+    /// 慢 status 旧结果覆盖新结果的窗口与无谓图标重绘一并消除。
+    @Test func identicalReportDoesNotRepublish() async {
+        StubURLProtocol.handler = { _ in (200, Self.proxiesJSON) }
+        let fake = FakeRunner([
+            FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0),
+            FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0),
+        ])
+        let model = PanelModel(bridge: CoreBridge(runner: fake), session: StubURLProtocol.install())
+        var emissions: [StatusReport?] = []
+        let cancellable = model.$report.sink { emissions.append($0) }
+        await model.refresh()
+        let countAfterFirst = emissions.count
+        #expect(countAfterFirst == 2) // 初值 nil + 首次权威值
+        await model.refresh()
+        #expect(emissions.count == countAfterFirst) // 相同 report 不重发（旧实现红：+1）
+        cancellable.cancel()
+    }
+
+    /// 收起态跳过（T13）：refresh(includeGroups: false) → /proxies 0 次（旧实现红：
+    /// 30s timer 全量拉组）；status 权威值仍落地（图标/控制面不受影响）。
+    @Test func collapsedRefreshSkipsProxiesFetch() async {
+        let proxiesCalls = CallCounterBox()
+        StubURLProtocol.handler = { request in
+            if request.url?.path.hasSuffix("/proxies") == true {
+                proxiesCalls.increment()
+            }
+            return (200, Self.proxiesJSON)
+        }
+        let model = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        await model.refresh(includeGroups: false)
+        #expect(proxiesCalls.value == 0)
+        #expect(model.report != nil)
+        #expect(model.groups.isEmpty)
+    }
+
+    // MARK: 批⑪ c9：mixed_port 副注 / 出站模式乐观值 / 错误分类文案
+
+    /// S7：系统代理行副注端口透传——p>0 才渲染地址；缺键/0（Go 读 settings 失败）
+    /// 回落通用文案（旧硬编码 "127.0.0.1:7897" 在可改端口下会显示错误事实）。
+    @Test func sysProxyNoteRendersPortOnlyWhenPositive() async {
+        StubURLProtocol.handler = { _ in (200, Self.proxiesJSON) }
+        let withPort = Self.statusWithPanel.replacingOccurrences(
+            of: "\"mode\":\"rule\"",
+            with: "\"mode\":\"rule\",\"mixed_port\":7898")
+        let model = makeModel([FakeRunner.Reply(output: withPort, exitCode: 0)])
+        await model.refresh()
+        #expect(model.sysProxyNote == "127.0.0.1:7898")
+
+        let zeroPort = Self.statusWithPanel.replacingOccurrences(
+            of: "\"mode\":\"rule\"",
+            with: "\"mode\":\"rule\",\"mixed_port\":0")
+        let model2 = makeModel([FakeRunner.Reply(output: zeroPort, exitCode: 0)])
+        await model2.refresh()
+        #expect(model2.sysProxyNote == "本机混合端口") // 0 不渲染地址
+
+        let model3 = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        await model3.refresh()
+        #expect(model3.sysProxyNote == "本机混合端口") // 旧 CLI 缺键
+    }
+
+    /// T18①：出站模式乐观翻转 → refresh 权威值追上后交接（旧实现红：65s 档等待期
+    /// 点击立即回弹）。WHY 慢 mode 桩：FakeRunner 应答 µs 级，在途窗口过短轮询赶不上
+    /// ——200ms 延迟模拟 CLI 65s 档的等待期。WHY mode 后 status 变体（域审 P3-1 折入）：
+    /// pending 现在只在权威值追上时清除——恒 rule 的桩会让 pending 保留（真实语义），
+    /// 必须让 mode 命令后的 status 返回 global 才能验证交接。
+    @Test func setModeOptimisticFlipThenAuthoritativeHandover() async throws {
+        StubURLProtocol.handler = { _ in (200, Self.proxiesJSON) }
+        let globalStatus = Self.statusWithPanel.replacingOccurrences(
+            of: "\"mode\":\"rule\"", with: "\"mode\":\"global\"")
+        let fake = SlowModeRunner(statusJSON: Self.statusWithPanel,
+                                  statusJSONAfterMode: globalStatus,
+                                  modeDelayNanos: 200_000_000)
+        let model = PanelModel(bridge: CoreBridge(runner: fake), session: StubURLProtocol.install())
+        await model.refresh()
+        #expect(model.effectiveMode == "rule")
+        async let apply: Void = model.setMode("global")
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline, model.pendingMode == nil {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        #expect(model.effectiveMode == "global") // 乐观值撑住在途窗口
+        await apply
+        #expect(model.pendingMode == nil)        // 权威值追上后清除
+        #expect(model.effectiveMode == "global") // effective 交接给权威口径
+        #expect(fake.calls.contains(["mode", "global"]))
+    }
+
+    /// T18②：CLI 失败 → 乐观值回退 + 分类文案（fallback + 退出码，S9）。
+    @Test func setModeFailureRevertsAndSurfacesExitCode() async {
+        StubURLProtocol.handler = { _ in (200, Self.proxiesJSON) }
+        let fake = FakeRunner([
+            FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0), // 初始 status
+            FakeRunner.Reply(output: "", exitCode: 1),                   // mode 失败（退出码 1）
+            FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0), // 失败后的刷新 status
+        ])
+        let model = PanelModel(bridge: CoreBridge(runner: fake), session: StubURLProtocol.install())
+        await model.refresh()
+        await model.setMode("global")
+        #expect(model.pendingMode == nil)       // 失败回退
+        #expect(model.effectiveMode == "rule")  // 视觉回落权威值
+        #expect(model.toast?.contains("模式切换失败") == true)
+        #expect(model.toast?.contains("退出码 1") == true) // S9 分类文案（退出码透传）
+    }
+
+    /// T18③：连点只发一次 mode 命令（modeInFlight 在途守卫；旧实现红：并发双写 2 次）。
+    @Test func concurrentSetModeIssuesSingleCommand() async {
+        StubURLProtocol.handler = { _ in (200, Self.proxiesJSON) }
+        let fake = FakeRunner([
+            FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0), // 初始 status
+            FakeRunner.Reply(output: "", exitCode: 0),                   // mode（唯一一次）
+            FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0), // 刷新 status
+        ])
+        let model = PanelModel(bridge: CoreBridge(runner: fake), session: StubURLProtocol.install())
+        await model.refresh()
+        async let a: Void = model.setMode("global")
+        async let b: Void = model.setMode("global")
+        _ = await (a, b)
+        let modeCalls = fake.calls.filter { $0 == ["mode", "global"] }
+        #expect(modeCalls.count == 1)
+    }
+
+    // MARK: 批⑪ c10：Node.flag 预计算（P4）
+
+    /// T20：旗帜在 Node 构建期一次算好（视图逐行扫描改读缓存值；日本/美国样例）。
+    @Test func nodeFlagPrecomputedAtConstruction() async {
+        StubURLProtocol.handler = { _ in (200, Self.proxiesJSON) }
+        let model = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        await model.refresh()
+        let groupA = model.groups.first { $0.id == "组A" }!
+        #expect(groupA.nodes.first { $0.name == "JP-1" }?.flag == "🇯🇵")
+        #expect(groupA.nodes.first { $0.name == "US-1" }?.flag == "🇺🇸")
+        #expect(groupA.nodes.first { $0.name == "HK-1" }?.flag == "🇭🇰")
+        #expect(groupA.nodes.first { $0.name == "Auto" }?.flag == "🌐") // 组名兜底旗帜
+    }
+}
+
+/// /proxies 调用计数（@Sendable handler 内累加；锁互斥防并发捕获告警）。
+private final class CallCounterBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var value = 0
+    func increment() { lock.withLock { value += 1 } }
+}
+
+/// 慢 mode 桩（批⑪ c9 T18①专用）：status 秒回基线 JSON，mode 命令延迟返回——
+/// 撑住 setMode 乐观窗口供轮询观察（壳层单测不真拉进程）。域审 P3-1 折入：
+/// mode 命令完成后 status 切到 `statusJSONAfterMode`（权威值追上），验证 pending 交接。
+private final class SlowModeRunner: CommandLineRunning, @unchecked Sendable {
+    private let statusJSON: String
+    private let statusJSONAfterMode: String
+    private let modeDelayNanos: UInt64
+    private let lock = NSLock()
+    private(set) var calls: [[String]] = []
+    private var modeApplied = false
+
+    init(statusJSON: String, statusJSONAfterMode: String, modeDelayNanos: UInt64) {
+        self.statusJSON = statusJSON
+        self.statusJSONAfterMode = statusJSONAfterMode
+        self.modeDelayNanos = modeDelayNanos
+    }
+
+    func run(_ args: [String], tolerate: Set<Int32>) async throws -> String {
+        if args.first == "mode" {
+            lock.withLock { calls.append(args) }
+            try? await Task.sleep(nanoseconds: modeDelayNanos)
+            lock.withLock { modeApplied = true }
+            return ""
+        }
+        let applied = lock.withLock { () -> Bool in
+            calls.append(args)
+            return modeApplied
+        }
+        return args.first == "status" ? (applied ? statusJSONAfterMode : statusJSON) : ""
+    }
+
+    func runWithTimeout(_ args: [String], timeout: TimeInterval, tolerate: Set<Int32>) async throws -> String {
+        try await run(args, tolerate: tolerate)
     }
 }

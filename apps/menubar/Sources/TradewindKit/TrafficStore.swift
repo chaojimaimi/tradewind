@@ -1,6 +1,18 @@
 import Combine
 import Foundation
 
+// MARK: - WS 任务最小面（批⑪ c5；ConnectionsStore.ConnectionsSocket 同款测试缝）
+
+/// WS 任务抽象：生产 = GatewayClient.webSocketTask，测试 = fake socket 驱动退避/
+/// 看门狗状态机（壳层测试绝不真连网络；T9/T14 可观察性前提）。
+protocol TrafficSocket: AnyObject {
+    func resume()
+    func receive() async throws -> URLSessionWebSocketTask.Message
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+}
+
+extension URLSessionWebSocketTask: TrafficSocket {}
+
 /// 迷你图单点采样（demo 60 点历史）。
 struct TrafficSample: Identifiable, Equatable {
     let id: Int // 序号即时间序（ ring buffer 内自增）
@@ -25,12 +37,17 @@ final class TrafficStore: ObservableObject {
     static let decayFactor: Double = 0.45
     /// 衰减尾部归零阈值（demo 3e3）
     static let decayFloor: Double = 3_000
+    /// 看门狗静默判死阈值（批⑪ c8，S4）：mihomo 1Hz 推送，连接建立后连续 5 帧丢失
+    /// 即判死（TCP 半开/休眠唤醒/网关 stall 的「活着但无帧」形态 receiveLoop 察觉不了）
+    static let staleTimeout: TimeInterval = 5
 
     @Published private(set) var down: Double = 0
     @Published private(set) var up: Double = 0
     @Published private(set) var history: [TrafficSample] = []
     @Published private(set) var todayBytes: Double = 0
     @Published private(set) var connected = false
+    /// 最近一帧到达时刻（批⑪ c8 看门狗基准；distantPast=从未收到帧）
+    private(set) var lastFrameAt: Date = .distantPast
 
     private var gateway: GatewayClient?
     /// 活跃流标记（batch10 §2.11 幂等判据）：attach 建流置 true、stop() 置 false。
@@ -39,24 +56,44 @@ final class TrafficStore: ObservableObject {
     private var flowActive = false
     private var receiveLoopTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
-    private var webSocket: URLSessionWebSocketTask?
+    private var webSocket: (any TrafficSocket)?
     private(set) var backoff: TimeInterval = 1
+    /// 看门狗定时器（批⑪ c8，S4）：1s tick 检测「连接活着但无帧」；测试直调
+    /// watchdogTick() 驱动，不依赖真实定时器。
+    private var watchdogTimer: Timer?
+    /// 衰减定时器单例持有（批⑪ c8，S10）：旧实现不持有引用——断连期每次接收失败
+    /// /attach(nil) 各建一个 Timer，叠加 tick 重复乘 decayFactor（瞬跳归零）且无法统一取消
+    private(set) var decayTimer: Timer?
     private var sampleCounter = 0
     private var samplesSincePersist = 0
     private var currentDayKey = ""
     /// 注入点：测试用可控时钟
     private let now: () -> Date
     private let defaults: UserDefaults?
+    /// 退避抖动缝（批⑪ c5）：生产 ±15% 防惊群；测试注入恒等即可读确定性序列
+    /// （backoff 字段仍是确定性值，jitter 只作用于休眠时长）。
+    private let jitter: (TimeInterval) -> TimeInterval
+    /// WS 构造缝（批⑪ c5，ConnectionsStore.socketFactory 同款 optional-init-param 先例）：
+    /// 测试注入 fake socket 计数重建；默认路径复用 GatewayClient 构造缝（attach 测试
+    /// 的 task 计数仍有效）。
+    private let socketFactory: (GatewayClient) -> any TrafficSocket
 
-    init(defaults: UserDefaults? = .standard, now: @escaping () -> Date = Date.init) {
+    init(defaults: UserDefaults? = .standard,
+         now: @escaping () -> Date = Date.init,
+         jitter: @escaping (TimeInterval) -> TimeInterval = { $0 * Double.random(in: 0.85...1.15) },
+         socketFactory: ((GatewayClient) -> any TrafficSocket)? = nil) {
         self.defaults = defaults
         self.now = now
+        self.jitter = jitter
+        self.socketFactory = socketFactory ?? { $0.webSocketTask(path: "traffic") }
         loadPersisted()
     }
 
     deinit {
         receiveLoopTask?.cancel()
         reconnectTask?.cancel()
+        watchdogTimer?.invalidate()
+        decayTimer?.invalidate()
     }
 
     // MARK: 生命周期
@@ -76,6 +113,7 @@ final class TrafficStore: ObservableObject {
         receiveLoopTask?.cancel()
         reconnectTask?.cancel()
         webSocket?.cancel(with: .normalClosure, reason: nil)
+        invalidateWatchdog() // 旧流作废：看门狗一并撤（重建连接时 startWatchdog 再挂）
         connected = false
         self.gateway = gateway
         guard gateway != nil else {
@@ -92,6 +130,9 @@ final class TrafficStore: ObservableObject {
         receiveLoopTask?.cancel()
         reconnectTask?.cancel()
         webSocket?.cancel(with: .normalClosure, reason: nil)
+        invalidateWatchdog()
+        decayTimer?.invalidate()
+        decayTimer = nil
         connected = false
         persistNow()
     }
@@ -100,17 +141,58 @@ final class TrafficStore: ObservableObject {
 
     private func connect() {
         guard let gateway else { return }
-        let task = gateway.webSocketTask(path: "traffic")
-        webSocket = task
-        task.resume()
+        let socket = socketFactory(gateway)
+        webSocket = socket
+        socket.resume()
+        // 批⑪ 复验折入：连接建立即重置看门狗基准——「建立成功但一帧都不来」也是假活，
+        // 旧实现在首帧前 connected 恒 false，看门狗永不判死（receiveLoop 永久挂起）
+        lastFrameAt = now()
+        startWatchdog() // 连接建立即挂看门狗（半开/stall 期 receiveLoop 永久挂起的防线）
         receiveLoopTask = Task { [weak self] in
-            await self?.receiveLoop(task: task)
+            await self?.receiveLoop(socket: socket)
         }
+    }
+
+    // MARK: 看门狗（批⑪ c8，S4）
+
+    private func startWatchdog() {
+        watchdogTimer?.invalidate() // 先撤旧再挂：重连链上不叠加多个 tick
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
+            Task { @MainActor in
+                guard let self else {
+                    timer.invalidate()
+                    return
+                }
+                self.watchdogTick()
+            }
+        }
+    }
+
+    /// 看门狗单 tick（1s 周期；internal 供测试直调驱动）：连接活着但超过 staleTimeout
+    /// 无帧 → cancel socket（receiveLoop catch 异步感知并走既有退避重连）。
+    /// 判据只看「最近一帧（或建连）时刻」——不要求 connected：建连成功后一帧都不来
+    /// （网关接受 WS 但内核不推）同样是假活；退避/重连期旧 socket 被 cancel 无害，
+    /// connect 会重建并重置基准。
+    func watchdogTick() {
+        guard webSocket != nil else {
+            invalidateWatchdog()
+            return
+        }
+        if now().timeIntervalSince(lastFrameAt) > Self.staleTimeout {
+            webSocket?.cancel(with: .goingAway, reason: nil)
+            invalidateWatchdog()
+        }
+    }
+
+    private func invalidateWatchdog() {
+        watchdogTimer?.invalidate()
+        watchdogTimer = nil
     }
 
     private func scheduleReconnect() {
         guard gateway != nil else { return } // 仅存在性检查（绑定值未用，消 unused 警告）
-        let delay = backoff
+        reconnectTask?.cancel() // 单活重连不变式（ConnectionsStore:261 同款，批⑪ c5）
+        let delay = jitter(backoff)
         reconnectTask = Task { [weak self] in
             let nanoseconds = UInt64(delay * 1_000_000_000)
             try? await Task.sleep(nanoseconds: nanoseconds)
@@ -126,11 +208,12 @@ final class TrafficStore: ObservableObject {
 
     // MARK: 接收与采样
 
-    private func receiveLoop(task: URLSessionWebSocketTask) async {
-        backoff = 1
+    private func receiveLoop(socket: any TrafficSocket) async {
+        // 批⑪ c5：删「入口无条件 backoff=1」——每次重连后重置会把指数序列打回恒 ≈2s；
+        // 重置只随拆建（attach/start 的 backoff=1）与「收到有效帧」（handle）发生
         while !Task.isCancelled {
             do {
-                let message = try await task.receive()
+                let message = try await socket.receive()
                 handle(message: message)
             } catch {
                 connected = false
@@ -145,11 +228,14 @@ final class TrafficStore: ObservableObject {
     }
 
     /// 处理一条 WS 消息：{up, down} 每秒推送 ≈1s 字节量。
-    private func handle(message: URLSessionWebSocketTask.Message) {
+    /// WHY internal：单测直调驱动退避重置语义（ConnectionsStore.handle 同款先例）。
+    func handle(message: URLSessionWebSocketTask.Message) {
+        lastFrameAt = now() // 批⑪ c8：任何一帧到达即刷新看门狗基准（收到帧=传输层活着）
         guard case let .string(text) = message,
               let payload = try? JSONDecoder().decode(TrafficPayload.self, from: Data(text.utf8))
-        else { return } // 非 JSON 心跳帧忽略（保持连接继续收）
+        else { return } // 非 JSON 心跳帧忽略（保持连接继续收；不计健康——退避不重置）
         connected = true
+        backoff = 1 // 批⑪ c5：成功解码后才算健康（v1.1 口径与 ConnectionsStore 统一）
         ingest(down: payload.down, up: payload.up)
     }
 
@@ -182,9 +268,12 @@ final class TrafficStore: ObservableObject {
     }
 
     /// 衰减定时器：断线时把余量排到 0（收到新样本即停）。
+    /// 批⑪ c8（S10）：持有单例引用——先撤旧再建，断连期多次触发只存在一个衰减
+    /// Timer（旧实现叠加 tick 重复乘 decayFactor，衰减瞬跳归零）。
     private func startDecay() {
+        decayTimer?.invalidate()
         // WHY 不用 Combine timer：500ms 轻量 Timer 足够，且 MainActor 上下文确定
-        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
+        decayTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
             Task { @MainActor in
                 guard let self else {
                     timer.invalidate()

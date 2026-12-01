@@ -44,6 +44,10 @@ struct StatusReport: Codable, Equatable {
     let tun: Tun?
     let profile: Profile
     let panelURL: String
+    /// 混合端口透传（批⑪ c9，S7）：面板系统代理行副注数据源。nil=旧 CLI 缺键
+    /// （版本偏斜容忍，tun/form 同先例）；0=Go 侧 settings 读失败——消费侧必须
+    /// p > 0 才渲染地址（sysProxyNote）。
+    let mixedPort: Int?
     /// 统一更新中心投影（批⑧ §2.6）：nil=从未检查过/旧 CLI 缺键（Go 侧指针 omitempty
     /// 不输出该节——版本偏斜容忍，tun 同先例；投影已剥离 notified_tag 簿记）。
     let updates: UpdateCenterReport?
@@ -55,6 +59,7 @@ struct StatusReport: Codable, Equatable {
         case tun
         case profile
         case panelURL = "panel_url"
+        case mixedPort = "mixed_port"
         case updates
     }
 
@@ -75,7 +80,9 @@ struct StatusReport: Codable, Equatable {
 /// 壳侧错误类型：面向用户可读，绝不回显进程内部细节（stderr 可能含路径）。
 enum CoreBridgeError: Error, Equatable {
     case cliNotFound
-    case cliFailed(command: String)
+    /// CLI 非零退出（批⑪ c9，S9 加退出码分类）：status=-1 为哨兵值（进程 spawn
+    /// 失败/网关 HTTP 非成功，无真实退出码可携带）；其余为 process.terminationStatus。
+    case cliFailed(command: String, status: Int32)
     case decode(String)
     case badPanelURL(String)
     /// 无当前订阅（subsIntervalCurrent 的 current 定位落空；status --json profile.uid 为空）
@@ -87,4 +94,18 @@ enum CoreBridgeError: Error, Equatable {
     /// enhance set|clear 恒退出 0，失败信息在 stdout JSON error 字段——直接透传
     /// 给 toast/三态展示，不掺壳侧措辞）
     case cliMessage(String)
+
+    /// 超时分类（批⑪ c9，S9）：写编排超时=可能已部分生效，消费方给独立文案
+    /// （SettingsModel:299-306 口径推广到面板动作；集中放扩展防各处 `if case` 散落）。
+    var isTimedOut: Bool {
+        if case .timedOut = self { return true }
+        return false
+    }
+
+    /// cliFailed 携带的退出码（非 cliFailed / spawn 哨兵 -1 场景照常透传，消费侧
+    /// 自行决定是否展示）。
+    var exitStatus: Int32? {
+        if case let .cliFailed(_, status) = self { return status }
+        return nil
+    }
 }

@@ -13,6 +13,9 @@ struct ProxyGroup: Identifiable, Equatable {
         let delay: Int?
         /// 成员本身是策略组=嵌套组，视图据此渲染「组」徽标（v0.4.4）
         let isGroup: Bool
+        /// 旗帜（批⑪ c10，P4）：构建时一次算好——CountryFlag 扫描较重（中文别名
+        /// contains + uppercased + 城市表），逐行重复调用在百节点组下纯浪费
+        let flag: String
     }
 
     let id: String
@@ -74,6 +77,8 @@ final class PanelModel: ObservableObject {
     @Published var busy = false
     /// 操作失败的用户可读提示（toast 位）；自动 3s 清除
     @Published var toast: String?
+    /// 出站模式切换在途守卫（批⑪ c9，S8）：在途时拒绝重入——seg 连点不再并发双写
+    private var modeInFlight = false
     /// 乐观值（v0.4.7 方案 B）：动作发起即翻转 UI，refresh 权威值落地后清除；
     /// 失败清除即视觉回退 + toast。nil = 无在途动作，一切以 report 权威值为准。
     /// WHY 2026-11-19 用户复测"点击仍有卡顿（较前减轻）"——async 化后主线程已不阻塞，
@@ -83,6 +88,9 @@ final class PanelModel: ObservableObject {
     @Published private(set) var pendingRunning: Bool?
     /// 同上，TUN 开关（批⑥ §4）的乐观值——90s 编排（首装含提权弹窗）期 UI 不悬空。
     @Published private(set) var pendingTUN: Bool?
+    /// 同上，出站模式切换（批⑪ c9，S8）的乐观值——CLI 65s 档等待期 seg 不回弹，
+    /// 连点被 modeInFlight 守卫拒绝（无乐观值时点击立即回弹 + 并发双写，F9）。
+    @Published private(set) var pendingMode: String?
     private(set) var gateway: GatewayClient?
     private let bridge: CoreBridge?
     /// 网关会话注入点（URLProtocol stub 单测；生产默认 .shared）
@@ -151,6 +159,16 @@ final class PanelModel: ObservableObject {
         guard effectiveTUN, report != nil, !tunRunning else { return nil }
         return "服务异常"
     }
+    /// 出站模式 effective 口径（批⑪ c9，S8）：pending 优先——点击立即翻转 seg，
+    /// refresh 权威值落地后清除交接。无 report 时回落 "rule"（与旧渲染口径一致）。
+    var effectiveMode: String { pendingMode ?? report?.mode ?? "rule" }
+    /// 系统代理行副注（批⑪ c9，S7）：mixed_port 透传自 status --json（c3 新键）。
+    /// WHY p > 0 才渲染地址：旧 CLI 缺键 nil、Go 侧 settings 读失败输出 0——
+    /// 都不得渲染出错误事实（硬编码 "127.0.0.1:7897" 已删，端口可改）。
+    var sysProxyNote: String {
+        if let p = report?.mixedPort, p > 0 { return "127.0.0.1:\(p)" }
+        return "本机混合端口"
+    }
     /// 接入路径：系统代理或 TUN 至少一开（demo 口径 sysProxy || tun；批⑥ TUN 转正）。
     /// WHY effective 口径：菜单栏图标绿点随开关点击立即翻转（v0.4.7）
     /// WHY 不按 FeatureFlags.privilegedTUN 关门（M3 batch6 release-gate）：开关管的是
@@ -205,17 +223,64 @@ final class PanelModel: ObservableObject {
 
     // MARK: 刷新与动作
 
-    /// 拉取 status + 节点列表；失败不抛出（降级态呈现）。
-    func refresh() async {
+    /// 在途刷新合流（批⑪ c7）：单飞 Task + 等待者合并补刷 + 相等短路。
+    /// 一次开面板 .task/.onReceive 双触发或 timer+动作并发时，status 只探测一次；
+    /// 慢 status 下旧结果不得覆盖新结果（report/degraded 相等不回写）。
+    private var refreshTask: Task<Void, Never>?
+    /// 首飞是否已含 /proxies 段（等待者据此判定是否补刷）
+    private var refreshIncludesGroups = false
+    /// 补刷防重入（多个等待者只触发一次 /proxies）
+    private var groupsRefreshPending = false
+
+    /// 拉取 status（+可选节点列表）；失败不抛出（降级态呈现）。
+    /// includeGroups=false（收起态 30s timer）：跳过 /proxies——无人可见的组重建
+    /// 与图标重绘纯属浪费（F5/S3）；popover 展开后的首个 refresh 会补上。
+    func refresh(includeGroups: Bool = true) async {
+        if let inFlight = refreshTask {
+            // 在途合流：等待首飞结束。补刷判定按**进入时**的首飞标志求值（此后
+            // 首飞完成会清标志，事后读会漏判）；pending 标志让多个等待者只补一次
+            let needsGroupsTopUp = includeGroups && !refreshIncludesGroups
+            await inFlight.value
+            if needsGroupsTopUp, !groupsRefreshPending {
+                groupsRefreshPending = true
+                await refreshGroups()
+                groupsRefreshPending = false
+            }
+            return
+        }
+        refreshIncludesGroups = includeGroups
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.performRefresh(includeGroups: includeGroups)
+        }
+        refreshTask = task
+        await task.value
+        refreshTask = nil
+        refreshIncludesGroups = false
+    }
+
+    /// 单飞执行体：status → 相等短路回写 → 网关接线（attach 幂等，每次执行）→
+    /// 可选 /proxies；失败保持降级（degraded 写入加比较）。
+    private func performRefresh(includeGroups: Bool) async {
         guard let bridge else { return }
         do {
             let report = try await bridge.status()
-            self.report = report
+            if report != self.report {
+                self.report = report // 相等短路：旧结果覆盖新结果与无谓图标重绘一并消除
+            }
+            // 批⑪ 域审 P3-1 折入：权威值追上任一在途乐观值时才清除交接——动作后的
+            // refresh 若合流到「动作前快照」的在途首飞，旧快照不得把 pending 清掉
+            // （否则 seg/开关短暂回弹）；下一周期真实快照落地后在这里完成交接。
+            if let pending = pendingMode, report.mode == pending { pendingMode = nil }
+            if let pending = pendingSysProxy, report.sysProxy.applied == pending { pendingSysProxy = nil }
+            if let pending = pendingTUN, (report.tun?.enabled ?? false) == pending { pendingTUN = nil }
             gateway = GatewayClient(panelURL: report.panelURL, session: gatewaySession)
             traffic.attach(gateway: gateway)
-            await refreshGroups()
+            if includeGroups {
+                await refreshGroups()
+            }
         } catch {
-            degraded = true
+            if !degraded { degraded = true }
             traffic.attach(gateway: nil)
             showToast("状态获取失败：CLI 不可用")
         }
@@ -252,7 +317,7 @@ final class PanelModel: ObservableObject {
             }
         } catch {
             pendingRunning = nil
-            showToast(on ? "启动失败" : "停止失败")
+            showToast(failureToast(error, fallback: on ? "启动失败" : "停止失败"))
         }
         pendingRunning = nil
     }
@@ -271,19 +336,29 @@ final class PanelModel: ObservableObject {
     }
 
     /// 出站模式切换（PATCH 热生效；settings 回写由 CLI 保证崩溃不回退）。
+    /// 批⑪ c9（S8）：乐观值 + 在途守卫——点击立即翻转（pendingMode 撑住 65s 档
+    /// 等待期不回弹），连点/并发被 modeInFlight 拒绝；成功后保留到 refresh 权威值
+    /// 落地再清，失败立即清除（视觉回退）+ toast。
     func setMode(_ mode: String) async {
-        guard let bridge else { return }
+        guard let bridge, !modeInFlight else { return }
+        modeInFlight = true
+        defer { modeInFlight = false }
+        pendingMode = mode
         do {
             try await bridge.setMode(mode)
         } catch {
-            showToast("模式切换失败")
+            pendingMode = nil
+            showToast(failureToast(error, fallback: "模式切换失败"))
         }
         await refresh()
+        // 批⑪ 域审 P3-1 折入：只在权威值追上时清（refresh 可能合流到动作前快照——
+        // 旧快照不得把乐观值清掉；真实快照由 performRefresh 在下一周期接管）
+        if report?.mode == mode { pendingMode = nil }
     }
 
     /// 系统代理开关（幂等；on 需内核可达——CLI 侧守卫，失败明确报错）。
-    /// 乐观更新（v0.4.7）：入口即置 pendingSysProxy 翻转 UI，CLI 失败清除（视觉回退），
-    /// refresh 权威值落地后清除（交接给权威口径）。WHY 见 pendingSysProxy 定义处。
+    /// 乐观更新（v0.4.7）：入口即置 pendingSysProxy 翻转 UI，CLI 失败清除（视觉回退）；
+    /// 权威值追上后清除（交接给权威口径，批⑪ 域审 P3-1 同款条件清除防合流回弹）。
     func setSysProxy(on: Bool) async {
         guard let bridge else { return }
         pendingSysProxy = on
@@ -291,14 +366,15 @@ final class PanelModel: ObservableObject {
             try await bridge.sysProxy(on: on)
         } catch {
             pendingSysProxy = nil
-            showToast(on ? "系统代理开启失败（内核未运行？）" : "系统代理关闭失败")
+            showToast(failureToast(error, fallback: on ? "系统代理开启失败（内核未运行？）" : "系统代理关闭失败"))
         }
         await refresh()
-        pendingSysProxy = nil
+        if report?.sysProxy.applied == on { pendingSysProxy = nil }
     }
 
     /// TUN 模式开关（批⑥ §4 → `tun on|off`，90s 档：首装含提权弹窗等待）。
-    /// 乐观回显同 setSysProxy（pendingTUN）；失败视觉回退 + toast。
+    /// 乐观回显同 setSysProxy（pendingTUN）；失败视觉回退 + toast；
+    /// 权威值追上后清除（批⑪ 域审 P3-1 同款条件清除）。
     /// WHY 不设 busy 独占重入守卫：Go 编排幂等（已是目标态 no-op），双发无害。
     func setTUN(on: Bool) async {
         guard let bridge else { return }
@@ -307,10 +383,10 @@ final class PanelModel: ObservableObject {
             try await bridge.setTUN(enabled: on)
         } catch {
             pendingTUN = nil
-            showToast(on ? "TUN 开启失败（提权被取消或服务安装失败）" : "TUN 关闭失败")
+            showToast(failureToast(error, fallback: on ? "TUN 开启失败（提权被取消或服务安装失败）" : "TUN 关闭失败"))
         }
         await refresh()
-        pendingTUN = nil
+        if (report?.tun?.enabled ?? false) == on { pendingTUN = nil }
     }
 
     /// 切换节点：PUT 成功后本地乐观更新（内核失败不更新，重拉修正）。
@@ -319,7 +395,7 @@ final class PanelModel: ObservableObject {
         do {
             try await bridge.select(group: group.id, node: node)
         } catch {
-            showToast("节点切换失败")
+            showToast(failureToast(error, fallback: "节点切换失败"))
         }
         await refreshGroups()
     }
@@ -342,7 +418,7 @@ final class PanelModel: ObservableObject {
             try await bridge.unpin(group: group.id)
             cleared = true
         } catch {
-            showToast("恢复自动失败")
+            showToast(failureToast(error, fallback: "恢复自动失败"))
             cleared = false
         }
         await refreshGroups()
@@ -368,7 +444,7 @@ final class PanelModel: ObservableObject {
                 showToast("已恢复自动切换，内核将在测速周期内选中最低延迟")
             }
         } catch {
-            showToast("测速失败")
+            showToast(failureToast(error, fallback: "测速失败"))
         }
         await refreshGroups()
     }
@@ -434,9 +510,10 @@ final class PanelModel: ObservableObject {
     /// /proxies → 组视图模型；GLOBAL 聚合组与非组条目排除（与 CLI nodes 口径一致）。
     /// v0.4.15：组内成员按实测延迟升序（未测排尾，用户指令"延迟最低排最上"；
     /// 同延迟保持内核稳定序）——展示层排序，内核/CLI 口径不变。
+    /// 批⑪ c7：相等短路——/proxies 内容不变时不回写 @Published（免无谓 diff/重绘）。
     private func refreshGroups() async {
         guard let gateway else {
-            degraded = true
+            if !degraded { degraded = true }
             return
         }
         do {
@@ -444,11 +521,12 @@ final class PanelModel: ObservableObject {
             let names = proxies.proxies.keys
                 .filter { $0 != "GLOBAL" && proxies.proxies[$0]?.isGroup == true }
                 .sorted()
-            groups = names.map { name in
+            let newGroups = names.map { name in
                 let entry = proxies.proxies[name]!
                 let nodes = (entry.all ?? []).map { node in
                     ProxyGroup.Node(id: node, name: node, delay: proxies.proxies[node]?.lastDelay,
-                                    isGroup: proxies.proxies[node]?.isGroup ?? false)
+                                    isGroup: proxies.proxies[node]?.isGroup ?? false,
+                                    flag: CountryFlag.flag(for: node))
                 }
                 return ProxyGroup(
                     id: name,
@@ -469,12 +547,24 @@ final class PanelModel: ObservableObject {
                     fixed: entry.fixed.flatMap { $0.isEmpty ? nil : $0 }
                 )
             }
+            if newGroups != groups { groups = newGroups }
             activeGroupID = activeGroupID ?? groups.first?.id
-            degraded = false
+            if degraded { degraded = false }
         } catch {
-            groups = []
-            degraded = true
+            if !groups.isEmpty { groups = [] }
+            if !degraded { degraded = true }
         }
+    }
+
+    /// 动作失败文案分类（批⑪ c9，S9）：timedOut=编排可能已部分生效（SettingsModel
+    /// :299-306 口径推广到面板动作，不按普通失败回退语义误导）；cliFailed 追加退出码；
+    /// 其余（decode/cliNotFound/非桥错误）维持原 fallback 文案。
+    private func failureToast(_ error: Error, fallback: String) -> String {
+        guard let bridgeError = error as? CoreBridgeError else { return fallback }
+        if bridgeError.isTimedOut { return "操作可能仍在生效，稍后自动校正" }
+        // 哨兵 -1（spawn 失败/网关 HTTP 失败）无真实退出码语义，不展示给用户
+        if let status = bridgeError.exitStatus, status > 0 { return "\(fallback)（退出码 \(status)）" }
+        return fallback
     }
 
     private func showToast(_ message: String) {

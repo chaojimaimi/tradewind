@@ -290,7 +290,7 @@ private final class SetFailingRunner: CommandLineRunning, @unchecked Sendable {
     func run(_ args: [String], tolerate: Set<Int32>) async throws -> String {
         calls.append(args)
         if args.first == "settings", args.contains("set") {
-            throw CoreBridgeError.cliFailed(command: "settings")
+            throw CoreBridgeError.cliFailed(command: "settings", status: 1)
         }
         if args.first == "settings" { return baseline }
         if args.first == "autostart" { return #"{"installed":true,"loaded":true}"# }

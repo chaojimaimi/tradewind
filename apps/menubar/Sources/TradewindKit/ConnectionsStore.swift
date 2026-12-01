@@ -161,12 +161,17 @@ final class ConnectionsStore: ObservableObject {
     static let backoffCap: TimeInterval = 60
     /// WS 路径（网关反代 + FlushInterval=-1；显式 Cookie 由 GatewayClient 注入）
     static let wsPath = "connections"
+    /// 看门狗静默判死阈值（批⑪ c8，TrafficStore.staleTimeout 同值）：mihomo 1Hz 推送，
+    /// 连接建立后连续 5 帧丢失即判死（半开/stall 期 receiveLoop 察觉不了）
+    static let staleTimeout: TimeInterval = 5
 
     /// 当前连接表（start desc；每秒全量快照整表替换，展示上限 500）
     @Published private(set) var connections: [Connection] = []
     /// 真实活跃连接数（截断前原始计数；统计卡语义，审查 P3-2）
     @Published private(set) var activeCount = 0
     @Published private(set) var connected = false
+    /// 最近一帧到达时刻（批⑪ c8 看门狗基准；distantPast=从未收到帧）
+    private(set) var lastFrameAt: Date = .distantPast
     /// 生命周期代际（审查 P2：stop/start 各 +1——connect 在 provider 挂起窗口内
     /// 经历 stop→start 时，旧 connect 的 `guard running` 会见到新 start 的 true 而
     /// 复活建流（双 socket 其一引用丢失不可取消）；代际比对使陈旧 connect 失效）
@@ -182,18 +187,23 @@ final class ConnectionsStore: ObservableObject {
     private var socket: (any ConnectionsSocket)?
     private(set) var receiveTask: Task<Void, Never>?
     private(set) var reconnectTask: Task<Void, Never>?
+    /// 看门狗定时器（批⑪ c8）：1s tick 检测「连接活着但无帧」；测试直调 watchdogTick()
+    private var watchdogTimer: Timer?
     /// 生命周期开关（start/stop 幂等守卫；stop 后所有在途路径自检退出）
     private(set) var running = false
     /// 当前退避值（断连推进 1→2→4…60；成功建流重置 1）
     private(set) var backoff: TimeInterval = 1
+    /// 注入点：看门狗用可控时钟（TrafficStore 先例；测试快进判死窗口）
+    private let now: () -> Date
 
     /// 生产构造：桥解析 panelURL（CLI status 唯一来源，PanelModel 同口径）→
     /// GatewayClient。桥 nil（CLI 缺失降级）时网关恒不可用，页面呈未连接态；
-    /// gatewayProvider/socketFactory 仅供单测覆写（fake session 驱动状态机）。
+    /// gatewayProvider/socketFactory/now 仅供单测覆写（fake session 驱动状态机）。
     init(bridge: CoreBridge?, gatewayProvider: GatewayProvider? = nil,
-         socketFactory: SocketFactory? = nil) {
+         socketFactory: SocketFactory? = nil, now: @escaping () -> Date = Date.init) {
         self.gatewayProvider = gatewayProvider ?? Self.bridgeProvider(bridge)
         self.socketFactory = socketFactory ?? { $0.webSocketTask(path: Self.wsPath) }
+        self.now = now
     }
 
     private static func bridgeProvider(_ bridge: CoreBridge?) -> GatewayProvider {
@@ -207,6 +217,7 @@ final class ConnectionsStore: ObservableObject {
     deinit {
         receiveTask?.cancel()
         reconnectTask?.cancel()
+        watchdogTimer?.invalidate()
     }
 
     // MARK: 生命周期（窗口层 showSettings/orderOut + 连接页 onAppear/onDisappear 双挂）
@@ -218,6 +229,7 @@ final class ConnectionsStore: ObservableObject {
         generation += 1
         running = true
         backoff = 1
+        activeCount = 0 // 批⑪ c8（S6）：首帧前不显示旧数（stop 未清时 start 也不背着走）
         await connect()
     }
 
@@ -229,7 +241,9 @@ final class ConnectionsStore: ObservableObject {
         reconnectTask?.cancel()
         socket?.cancel(with: .normalClosure, reason: nil)
         socket = nil
+        invalidateWatchdog()
         connected = false
+        activeCount = 0 // 批⑪ c8（S6）：断流即清零——「活跃 N」与空表矛盾的挂旧数根因
         // 审查 P3-1：断流即清表——内核已停时退避最长 60s 循环会让陈旧连接行与
         // "活跃 N / 0 B/s"矛盾呈现；复开 1s 内被新快照回填
         connections = []
@@ -251,9 +265,48 @@ final class ConnectionsStore: ObservableObject {
         let socket = socketFactory(gateway)
         self.socket = socket
         socket.resume()
+        // 批⑪ 复验折入：连接建立即重置看门狗基准——「建立成功但一帧都不来」也是假活，
+        // 旧实现在首帧前 connected 恒 false，看门狗永不判死（receiveLoop 永久挂起）
+        lastFrameAt = now()
+        startWatchdog() // 连接建立即挂看门狗（TrafficStore 同款，批⑪ c8）
         receiveTask = Task { [weak self] in
             await self?.receiveLoop(socket: socket)
         }
+    }
+
+    // MARK: 看门狗（批⑪ c8，TrafficStore 同形）
+
+    private func startWatchdog() {
+        watchdogTimer?.invalidate() // 先撤旧再挂：重连链上不叠加多个 tick
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] timer in
+            Task { @MainActor in
+                guard let self else {
+                    timer.invalidate()
+                    return
+                }
+                self.watchdogTick()
+            }
+        }
+    }
+
+    /// 看门狗单 tick（1s 周期；internal 供测试直调驱动）：连接活着但超过 staleTimeout
+    /// 无帧 → cancel socket（receiveLoop catch 走既有退避重连）。判据只看「最近一帧
+    /// （或建连）时刻」——不要求 connected：建连成功后一帧都不来同样是假活；
+    /// 退避/重连期旧 socket 被 cancel 无害，connect 会重建并重置基准。
+    func watchdogTick() {
+        guard socket != nil else {
+            invalidateWatchdog()
+            return
+        }
+        if now().timeIntervalSince(lastFrameAt) > Self.staleTimeout {
+            socket?.cancel(with: .goingAway, reason: nil)
+            invalidateWatchdog()
+        }
+    }
+
+    private func invalidateWatchdog() {
+        watchdogTimer?.invalidate()
+        watchdogTimer = nil
     }
 
     private func scheduleReconnect() {
@@ -285,7 +338,8 @@ final class ConnectionsStore: ObservableObject {
     // MARK: 接收与入库
 
     private func receiveLoop(socket: any ConnectionsSocket) async {
-        backoff = 1 // 成功建流即重置退避（TrafficStore.receiveLoop 同款）
+        // 批⑪ c5：删「入口无条件 backoff=1」——重连后重置会把指数序列打回恒 ≈2s；
+        // 重置只随拆建（start 的 backoff=1）与「收到有效帧」（handle）发生
         while !Task.isCancelled {
             do {
                 let message = try await socket.receive()
@@ -302,10 +356,12 @@ final class ConnectionsStore: ObservableObject {
     /// 处理一条 WS 消息：全量快照解码入库；非 JSON/解码失败帧忽略（保持连接继续收，
     /// TrafficStore.handle 同款容错）。
     func handle(message: URLSessionWebSocketTask.Message) {
+        lastFrameAt = now() // 批⑪ c8：任何一帧到达即刷新看门狗基准（收到帧=传输层活着）
         guard case let .string(text) = message,
               let payload = try? JSONDecoder().decode(ConnectionsSnapshot.self, from: Data(text.utf8))
         else { return }
         connected = true
+        backoff = 1 // 批⑪ c5：成功解码后才算健康（口径与 TrafficStore 统一）
         ingest(payload)
     }
 

@@ -168,6 +168,21 @@ import Testing
         #expect(!store.running)
     }
 
+    /// 批⑪ c8（T16）：stop/start 清 activeCount（S6）——「活跃 N」与空表矛盾的
+    /// 挂旧数根因（旧实现只在 ingest 写 activeCount：stop 清表不清计数）。
+    @Test func stopAndStartClearActiveCount() async {
+        let store = ConnectionsStore(bridge: nil)
+        store.ingest(ConnectionsSnapshot(connections: [conn(id: "a", start: stamp(0))]))
+        #expect(store.activeCount == 1)
+        store.stop()
+        #expect(store.activeCount == 0) // 断流即清零（旧实现红：仍挂着 1）
+        await store.start()
+        #expect(store.activeCount == 0) // start 复位：首帧前不显示旧数
+        store.ingest(ConnectionsSnapshot(connections: [conn(id: "b", start: stamp(1))]))
+        #expect(store.activeCount == 1) // 首帧后恢复真实计数
+        store.stop()
+    }
+
     @Test func startWithFailingSocketAdvancesBackoffAndSchedulesReconnect() async {
         let socket = FakeSocket()
         let store = ConnectionsStore(
@@ -279,4 +294,169 @@ private final class FakeSocket: ConnectionsSocket {
 private final class CallCounter: @unchecked Sendable {
     private(set) var value = 0
     func increment() { value += 1 }
+}
+
+/// 批⑪ c5（T10）：真指数退避状态机（fake socket 驱动，绝不真连网络）。
+/// 重连休眠=真实 backoff 秒：使「观察到 backoff=N」与「已完成失败次数」确定性对应
+/// （下一次重连在 N 秒后，窗口内计数稳定；TrafficStoreBackoffTests 同形）。
+@Suite @MainActor struct ConnectionsBackoffTests {
+    /// 长窗轮询（真实退避时序：2s+4s 到 backoff=8；上限 15s——域审 P3-2：10s 仅
+    /// 4s 余量，负载尖峰下会假红）。
+    private func waitUntil(_ condition: () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(15)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return condition()
+    }
+
+    @Test func consecutiveFailuresAdvanceBackoffWithoutReceiveLoopReset() async {
+        // 连续真实失败（经重连定时器）3 次：backoff 依次 1→2→4→8 且 socketFactory
+        // 计数 == 已完成失败次数（旧实现红：receiveLoop 入口重置使 backoff 恒 ≈2，
+        // 永远到不了 8）
+        let counter = CallCounter()
+        let store = ConnectionsStore(
+            bridge: nil,
+            gatewayProvider: { GatewayClient(panelURL: "http://127.0.0.1:1/ui/testtoken/") },
+            socketFactory: { _ in counter.increment(); return FakeSocket() })
+        await store.start()
+        let reached = await waitUntil { store.backoff == 8 }
+        #expect(reached)
+        #expect(store.backoff == 8)
+        #expect(!store.connected)
+        #expect(counter.value == 3) // 首连 + 2 轮重连 == 已完成失败次数
+        store.stop()
+    }
+
+    @Test func validFrameResetsBackoffButMalformedDoesNot() async {
+        // 有效快照帧成功解码 → backoff 归 1；非 JSON 帧不重置（批⑪ c5 口径）
+        let store = ConnectionsStore(
+            bridge: nil,
+            gatewayProvider: { GatewayClient(panelURL: "http://127.0.0.1:1/ui/testtoken/") },
+            socketFactory: { _ in FakeSocket() })
+        await store.start()
+        _ = await waitUntil { store.backoff == 2 } // 首败已发生（毫秒级）
+        #expect(store.backoff == 2)
+        store.handle(message: .string("not json"))
+        #expect(store.backoff == 2) // 非 JSON 帧：不重置
+        #expect(!store.connected)   // 也不置建流标记
+        store.handle(message: .string(#"{"downloadTotal":1,"uploadTotal":2}"#)) // 最小合法快照帧
+        #expect(store.backoff == 1) // 有效帧成功解码 → 归 1
+        #expect(store.connected)
+        store.stop()
+    }
+}
+
+/// 批⑪ c8：ConnectionsStore 看门狗（TrafficStoreWatchdogTests 同形；clock 注入
+/// 快进判死窗口，watchdogTick 直调驱动，不依赖真实 1s 定时器）。
+@Suite @MainActor struct ConnectionsWatchdogTests {
+    /// 单帧后挂起的 fake socket：serve 一条快照帧后轮询 cancel 标志直至抛错
+    /// （模拟真 socket：cancel 使 receive 失败——receiveLoop catch 异步感知）。
+    private final class FrameThenParkSocket: ConnectionsSocket {
+        enum StubError: Error { case cancelled }
+        private(set) var resumed = false
+        private(set) var cancelled = false
+        private var servedFrame = false
+
+        func receive() async throws -> URLSessionWebSocketTask.Message {
+            if !servedFrame {
+                servedFrame = true
+                return .string(#"{"downloadTotal":1,"uploadTotal":2}"#)
+            }
+            while !cancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                if Task.isCancelled { throw CancellationError() }
+            }
+            throw StubError.cancelled
+        }
+
+        func resume() { resumed = true }
+
+        func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+            cancelled = true
+        }
+    }
+
+    /// 轮询等待 MainActor 异步状态就绪（上限 5s 防挂死）。
+    private func waitUntil(_ condition: () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return condition()
+    }
+
+    @Test func watchdogCancelsStaleConnectionAfterThreshold() async {
+        // 帧已收 → 快进 6s（>staleTimeout 5s）→ watchdogTick 判死：cancel 记录；
+        // connected == false 由 receiveLoop 的 catch 异步置位（waitUntil 轮询）
+        var fakeNow = Date(timeIntervalSince1970: 2_000_000)
+        let socket = FrameThenParkSocket()
+        let store = ConnectionsStore(
+            bridge: nil,
+            gatewayProvider: { GatewayClient(panelURL: "http://127.0.0.1:1/ui/testtoken/") },
+            socketFactory: { _ in socket },
+            now: { fakeNow })
+        await store.start()
+        #expect(await waitUntil { store.connected }) // 帧已处理
+        fakeNow = fakeNow.addingTimeInterval(6)
+        store.watchdogTick()
+        #expect(socket.cancelled)
+        #expect(await waitUntil { !store.connected }) // catch 异步置位
+        store.stop()
+    }
+
+    @Test func watchdogKeepsFreshConnection() async {
+        // 快进 4s（<staleTimeout 5s）→ 不 cancel、连接保持
+        var fakeNow = Date(timeIntervalSince1970: 2_000_000)
+        let socket = FrameThenParkSocket()
+        let store = ConnectionsStore(
+            bridge: nil,
+            gatewayProvider: { GatewayClient(panelURL: "http://127.0.0.1:1/ui/testtoken/") },
+            socketFactory: { _ in socket },
+            now: { fakeNow })
+        await store.start()
+        #expect(await waitUntil { store.connected })
+        fakeNow = fakeNow.addingTimeInterval(4)
+        store.watchdogTick()
+        #expect(!socket.cancelled)
+        #expect(store.connected)
+        store.stop()
+    }
+
+    /// 建连后一帧都不来的假活（批⑪ 复验折入）：旧实现看门狗要求 connected，
+    /// 而 connected 只在首帧置位 → 此形态 receiveLoop 永久挂起、永不判死。
+    private final class NeverFrameSocket: ConnectionsSocket {
+        enum StubError: Error { case cancelled }
+        private(set) var cancelled = false
+        func receive() async throws -> URLSessionWebSocketTask.Message {
+            while !cancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                if Task.isCancelled { throw CancellationError() }
+            }
+            throw StubError.cancelled
+        }
+        func resume() {}
+        func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+            cancelled = true
+        }
+    }
+
+    @Test func silentFromConnectCancelledByWatchdog() async {
+        // 建连成功但从未收到帧：connected 恒 false，看门狗仍须按「建连基准」判死
+        var fakeNow = Date(timeIntervalSince1970: 2_000_000)
+        let socket = NeverFrameSocket()
+        let store = ConnectionsStore(
+            bridge: nil,
+            gatewayProvider: { GatewayClient(panelURL: "http://127.0.0.1:1/ui/testtoken/") },
+            socketFactory: { _ in socket },
+            now: { fakeNow })
+        await store.start()
+        #expect(!store.connected) // 从未收到帧
+        fakeNow = fakeNow.addingTimeInterval(6)
+        store.watchdogTick()
+        #expect(socket.cancelled) // 旧实现红：connected 门槛使永不判死
+        store.stop()
+    }
 }

@@ -237,7 +237,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             popover.performClose(sender)
         } else {
             popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
-            model.notifyPopoverShown()
+            // 批⑪ c7：删 statusItemClicked 的 notifyPopoverShown——popoverWillShow
+            // 已发一次（PopoverView .task + .onReceive 同帧共 2-3 条并发 refresh，
+            // 合流后首次双触发成本≈0，此处再发属纯重复）
         }
     }
 
@@ -474,7 +476,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshTimer?.invalidate()
         let interval: TimeInterval = popover.isShown ? 5 : 30
         refreshTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.model.refresh() }
+            Task { @MainActor in
+                guard let self else { return }
+                // 批⑪ c7（P1）：收起态 timer 跳过 /proxies（无人可见的组重建+图标重绘
+                // 纯浪费）；按**触发时**的开合态判定——timer 存续期 popover 可随时开合
+                await self.model.refresh(includeGroups: self.popover.isShown)
+            }
         }
     }
 

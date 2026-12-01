@@ -124,7 +124,8 @@ struct CommandLineRunner: CommandLineRunning {
         do {
             try process.run()
         } catch {
-            throw CoreBridgeError.cliFailed(command: args.first ?? "tradewind")
+            // spawn 失败无退出码可带：哨兵 -1（批⑪ c9，S9）
+            throw CoreBridgeError.cliFailed(command: args.first ?? "tradewind", status: -1)
         }
         // 父侧写端即刻关闭：EOF=所有写端关闭，父侧从不写子进程的 stdout/stderr，
         // 不关则子进程死后读循环可能永远等不到 EOF（Pipe 对象保活写端句柄）。
@@ -144,7 +145,9 @@ struct CommandLineRunner: CommandLineRunning {
             throw CoreBridgeError.timedOut(command: args.first ?? "tradewind")
         }
         if process.terminationStatus != 0 && !tolerate.contains(process.terminationStatus) {
-            throw CoreBridgeError.cliFailed(command: args.first ?? "tradewind")
+            // 批⑪ c9（S9）：退出码随错误透传（面板 toast「（退出码 N）」分类依据）
+            throw CoreBridgeError.cliFailed(command: args.first ?? "tradewind",
+                                            status: process.terminationStatus)
         }
         _ = stderrBox.text // 错误信息不进壳日志/弹窗：可能含本机路径（错误信息不泄露内部细节）
         return stdoutBox.text
@@ -271,18 +274,22 @@ final class CoreBridge {
     }
 
     /// 切换节点（组名/节点名含 emoji 由 CLI 侧 PathEscape 处理，原样传参即可）。
+    /// 批⑪ c6：65s write 档——Go 编排在调用层 AcquireMutationLock（nodes.go:69），
+    /// 锁等待上限 mutationWait=35s，10s 默认档会把正常等锁误判超时（sysProxy 先例）。
     func select(group: String, node: String) async throws {
-        _ = try await runner.run(["select", group, node])
+        _ = try await runner.runWithTimeout(["select", group, node], timeout: Self.writeTimeout)
     }
 
     /// 清除 URLTest/Fallback 组的手动固定节点，恢复自动测速选择（v0.4.16）。
+    /// 批⑪ c6：65s write 档（同 select——Go unpin 编排持 mutation.lock，最坏等锁 35s）。
     func unpin(group: String) async throws {
-        _ = try await runner.run(["unpin", group])
+        _ = try await runner.runWithTimeout(["unpin", group], timeout: Self.writeTimeout)
     }
 
     /// 出站模式热切换（rule|global|direct；非法值由 CLI 校验并报错）。
+    /// 批⑪ c6：65s write 档（Go mode 编排持 mutation.lock，mode.go:39）。
     func setMode(_ mode: String) async throws {
-        _ = try await runner.run(["mode", mode])
+        _ = try await runner.runWithTimeout(["mode", mode], timeout: Self.writeTimeout)
     }
 
     /// 系统代理开关（幂等语义由 CLI 保证；networksetup 可达数百 ms，async 化主因之一）。
@@ -292,14 +299,23 @@ final class CoreBridge {
         _ = try await runner.runWithTimeout(["sysproxy", on ? "on" : "off"], timeout: Self.writeTimeout)
     }
 
+    /// 停止内核编排超时（批⑪ c6）：Go StopW 等 stopTimeout=20s（stop.go:17/:58），
+    /// 30s 留余量——10s 档会在优雅管线（含系统代理精确还原）中途 SIGTERM 壳侧子进程。
+    static let stopTimeout: TimeInterval = 30
+
+    /// 测速编排超时（批⑪ c6）：Go 测速最坏 ceil(N/8)*5s（nodes.go:298-312，
+    /// delayConcurrency=8、DefaultDelayTimeoutMS=5000）——300 节点可达 190s，
+    /// 300s 留余量。仅放宽壳侧上限，CLI 内界不变。
+    static let delayTimeout: TimeInterval = 300
+
     /// 停止内核（优雅管线含系统代理精确还原）。
     func stopCore() async throws {
-        _ = try await runner.run(["stop"])
+        _ = try await runner.runWithTimeout(["stop"], timeout: Self.stopTimeout)
     }
 
     /// 组延迟测试（CLI delay [group]；有界并发 ≤8 由 CLI 保证，M1-plan §9）。
     func runDelay(group: String) async throws {
-        _ = try await runner.run(["delay", group])
+        _ = try await runner.runWithTimeout(["delay", group], timeout: Self.delayTimeout)
     }
 
     /// 前台拉起内核（detached 子进程：壳退出不影响内核，M2-plan §2.1）。

@@ -65,13 +65,18 @@ import Testing
     }
 
     @Test func loadPopulatesAllFourSlots() async {
-        // 逐槽探测：脚本按调用序应答（Slot.allCases 序 = global-merge/rules/proxies/groups）
-        let fake = FakeRunner([
-            FakeRunner.Reply(output: showGlobal, exitCode: 0),
-            FakeRunner.Reply(output: showEnabled, exitCode: 0),
-            FakeRunner.Reply(output: showEmpty, exitCode: 0),
-            FakeRunner.Reply(output: showEmpty, exitCode: 0),
-        ])
+        // 逐槽探测（批⑪ c10 并行化后调用序不再确定 → responder 按 args[2] 分发）：
+        // global-merge→showGlobal、rules→showEnabled、其余→showEmpty
+        let global = showGlobal
+        let enabled = showEnabled
+        let empty = showEmpty
+        let fake = FakeRunner(responder: { args in
+            switch args.count > 2 ? args[2] : "" {
+            case "global-merge": return FakeRunner.Reply(output: global, exitCode: 0)
+            case "rules": return FakeRunner.Reply(output: enabled, exitCode: 0)
+            default: return FakeRunner.Reply(output: empty, exitCode: 0)
+            }
+        })
         let model = EnhanceModel(bridge: CoreBridge(runner: fake))
         await model.load()
         #expect(model.isEnabled(.globalMerge))
@@ -83,11 +88,18 @@ import Testing
 
     @Test func clearedResidueFileIsNotEnabled() async {
         // clear 语义=写 0 字节文件（batch3 §3.1）：exists=true 但内容空白属空转态，
-        // 徽标不得"已启用"（批③发版冒烟实测修正）
-        let fake = FakeRunner(FakeRunner.Reply(output: showClearedResidue, exitCode: 0))
+        // 徽标不得"已启用"（批③发版冒烟实测修正）。域审 P3-3：并行探测后调用序
+        // 不确定——必须用 responder 把 residue 应答钉到 rules 槽，否则「decode 失败
+        // 缺位」会让断言平凡通过（不再走到 exists=true+空白内容的被测路径）。
+        let fake = FakeRunner(responder: { args in
+            let slot = args.count > 2 ? args[2] : ""
+            return FakeRunner.Reply(output: slot == "rules" ? showClearedResidue : showEmpty,
+                                    exitCode: 0)
+        })
         let model = EnhanceModel(bridge: CoreBridge(runner: fake))
         await model.load()
         #expect(!model.isEnabled(.rules))
+        #expect(fake.calls.contains(["enhance", "show", "rules", "--json"]))
     }
 
     @Test func loadSkippedWhileBusy() async {
@@ -99,14 +111,20 @@ import Testing
     }
 
     @Test func saveSuccessRefreshesBadgesAndToasts() async {
-        // set 后逐槽刷新（4 次 show）→ 徽标权威值落地 + toast 文案
-        let fake = FakeRunner([
-            FakeRunner.Reply(output: setOK, exitCode: 0),      // set
-            FakeRunner.Reply(output: showEnabled, exitCode: 0), // 刷新 global-merge
-            FakeRunner.Reply(output: showEnabled, exitCode: 0), // 刷新 rules
-            FakeRunner.Reply(output: showEmpty, exitCode: 0),   // 刷新 proxies
-            FakeRunner.Reply(output: showEmpty, exitCode: 0),   // 刷新 groups
-        ])
+        // set 后逐槽刷新（批⑪ c10 并行 4 show；调用序不确定 → responder 分发：
+        // set 命令→setOK、rules→showEnabled、其余→showEmpty）→ 徽标权威值落地 + toast
+        let enabled = showEnabled
+        let empty = showEmpty
+        let ok = setOK
+        let fake = FakeRunner(responder: { args in
+            if args.first == "enhance", args.count > 1, args[1] == "set" {
+                return FakeRunner.Reply(output: ok, exitCode: 0)
+            }
+            switch args.count > 2 ? args[2] : "" {
+            case "rules": return FakeRunner.Reply(output: enabled, exitCode: 0)
+            default: return FakeRunner.Reply(output: empty, exitCode: 0)
+            }
+        })
         let model = EnhanceModel(bridge: CoreBridge(runner: fake))
         let saved = await model.save(slot: .rules, content: "- DOMAIN,x,DIRECT\n")
         #expect(saved)

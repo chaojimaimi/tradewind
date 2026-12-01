@@ -13,6 +13,9 @@ final class FakeRunner: CommandLineRunning, @unchecked Sendable {
     /// runWithTimeout 收到的超时档（现役消费：subs/settings/enhance 65s 写档与 read 档记录；selfUpdate 断言已随 CLI 三态退役删除——批⑤ code-reviewer P3-1）
     private(set) var timeouts: [TimeInterval] = []
     private var script: [Reply] = []
+    /// 按参数分发应答（批⑪ c10：被调用方并行化后调用序不再确定，顺序敏感用例
+    /// 改用本形态；nil=默认队列行为，既有用例零改动）。锁内消费，并发安全。
+    private var responder: (([String]) -> Reply)?
     private let lock = NSLock()
 
     init(_ replies: Reply...) {
@@ -24,14 +27,26 @@ final class FakeRunner: CommandLineRunning, @unchecked Sendable {
         script = replies
     }
 
+    /// responder 形态（批⑪ c10）：按 args 分发应答（并行化后的顺序敏感用例）。
+    init(responder: @escaping ([String]) -> Reply) {
+        self.responder = responder
+    }
+
     func run(_ args: [String], tolerate: Set<Int32>) async throws -> String {
         // WHY withLock 而非 lock/defer unlock：async 上下文禁用手动 lock/unlock
         // （编译器警告 unavailable from asynchronous contexts），scoped 形态互斥语义不变。
         try lock.withLock {
             calls.append(args)
-            let reply = script.isEmpty ? Reply(output: "", exitCode: 0) : script.removeFirst()
+            let reply: Reply
+            if let responder {
+                reply = responder(args)
+            } else {
+                reply = script.isEmpty ? Reply(output: "", exitCode: 0) : script.removeFirst()
+            }
             if reply.exitCode != 0 && !tolerate.contains(reply.exitCode) {
-                throw CoreBridgeError.cliFailed(command: args.first ?? "tradewind")
+                // 批⑪ c9（S9）：透传脚本注入的退出码（cliFailed 分类断言面）
+                throw CoreBridgeError.cliFailed(command: args.first ?? "tradewind",
+                                                status: reply.exitCode)
             }
             return reply.output
         }
@@ -77,9 +92,28 @@ final class FakeRunner: CommandLineRunning, @unchecked Sendable {
 
     @Test func statusRejectsNonContractExitCodes() async {
         let fake = FakeRunner(FakeRunner.Reply(output: "", exitCode: 2))
-        await #expect(throws: CoreBridgeError.cliFailed(command: "status")) {
+        await #expect(throws: CoreBridgeError.cliFailed(command: "status", status: 2)) {
             try await CoreBridge(runner: fake).status()
         }
+    }
+
+    /// 批⑪ c9（T19）：cliFailed 退出码透传 + timedOut 分类辅助。
+    @Test func cliFailedCarriesExitStatusAndTimedOutClassifies() async {
+        let fake = FakeRunner(FakeRunner.Reply(output: "", exitCode: 3))
+        do {
+            _ = try await CoreBridge(runner: fake).panelURL()
+            Issue.record("expected cliFailed")
+        } catch let error as CoreBridgeError {
+            #expect(error == .cliFailed(command: "panel", status: 3))
+            #expect(error.exitStatus == 3)
+            #expect(!error.isTimedOut)
+        } catch {
+            Issue.record("unexpected error type: \(error)")
+        }
+        #expect(CoreBridgeError.timedOut(command: "x").isTimedOut)
+        #expect(CoreBridgeError.timedOut(command: "x").exitStatus == nil)
+        #expect(CoreBridgeError.cliFailed(command: "x", status: 1).isTimedOut == false)
+        #expect(CoreBridgeError.decode("y").exitStatus == nil)
     }
 
     @Test func statusRejectsGarbageOutput() async {
@@ -99,6 +133,25 @@ final class FakeRunner: CommandLineRunning, @unchecked Sendable {
         try await CoreBridge(runner: fake).sysProxy(on: true)
         #expect(fake.calls == [["sysproxy", "on"]])
         #expect(fake.timeouts == [65])
+    }
+
+    /// 批⑪ c6（T11）：超时档位与 Go 侧有界等待对齐——select/unpin/setMode 走
+    /// writeTimeout=65（Go 编排持 mutation.lock，锁等待上限 35s）、stop 走
+    /// stopTimeout=30（Go StopW stopTimeout=20s）、delay 走 delayTimeout=300
+    /// （Go 最坏 ceil(N/8)*5s ≈190s @300 节点）；常量契约一并锁定。
+    @Test func timeoutTiersAlignWithGoBoundedWaits() async throws {
+        #expect(CoreBridge.stopTimeout == 30)
+        #expect(CoreBridge.delayTimeout == 300)
+        let fake = TimeoutRecordingRunner()
+        let bridge = CoreBridge(runner: fake)
+        try await bridge.select(group: "G", node: "N")
+        try await bridge.unpin(group: "G")
+        try await bridge.setMode("global")
+        try await bridge.stopCore()
+        try await bridge.runDelay(group: "G")
+        #expect(fake.timeouts == [CoreBridge.writeTimeout, CoreBridge.writeTimeout,
+                                  CoreBridge.writeTimeout, CoreBridge.stopTimeout,
+                                  CoreBridge.delayTimeout])
     }
 
     /// 批⑥ §4：setTUN 参数拼装 + 90s 档（首装含提权弹窗等待 + 编排就绪 45s +
@@ -128,6 +181,20 @@ final class FakeRunner: CommandLineRunning, @unchecked Sendable {
 
     /// 无 tun 键的 status 输出（旧 CLI 形态）。
     private static let statusJSONWithoutTun = #"{"core":{"running":true,"pid":1,"version":"v"},"mode":"rule","sys_proxy":{"applied":false,"services":0},"profile":{"uid":"","name":""},"panel_url":""}"#
+
+    /// 批⑪ c9（T17）：mixed_port 解码——有键透传 / 缺键 nil（旧 CLI 兼容）/
+    /// 0 原样透传（Go 侧 settings 读失败形态，壳侧 sysProxyNote p>0 设防）。
+    @Test func statusDecodesMixedPortAndToleratesMissingKey() throws {
+        let withPort = Self.statusJSONWithoutTun.replacingOccurrences(
+            of: "\"mode\":\"rule\"",
+            with: "\"mode\":\"rule\",\"mixed_port\":7898")
+        #expect(try StatusReport.decode(withPort).mixedPort == 7898)
+        let zero = Self.statusJSONWithoutTun.replacingOccurrences(
+            of: "\"mode\":\"rule\"",
+            with: "\"mode\":\"rule\",\"mixed_port\":0")
+        #expect(try StatusReport.decode(zero).mixedPort == 0)
+        #expect(try StatusReport.decode(Self.statusJSONWithoutTun).mixedPort == nil)
+    }
 
     @Test func controlPlaneOperationsPassExactArguments() async throws {
         let fake = FakeRunner(
@@ -191,9 +258,24 @@ final class FakeRunner: CommandLineRunning, @unchecked Sendable {
 
     @Test func normalEchoReturnsFullOutput() async throws {
         // a) 正常子进程：输出完整、退出码 0（R9 契约锚——回归守护）
+        // WHY timeout 6s（批⑪放宽自 2s）：套件并行期机器负载尖峰（load>7 实测）
+        // 会把进程 spawn/排空推过紧预算成假阳超时——只放宽预算，断言不变。
         let runner = try makeRunner(script: "echo hello", grace: 0.05)
-        let output = try await runner.runWithTimeout(["x"], timeout: 2, tolerate: [])
+        let output = try await runner.runWithTimeout(["x"], timeout: 6, tolerate: [])
         #expect(output == "hello\n")
+    }
+
+    /// 批⑪ c9（T19）：spawn 失败走哨兵 status=-1（无真实退出码可带）。
+    @Test func spawnFailureSurfacesSentinelStatus() async {
+        let runner = CommandLineRunner(executablePath: "/tmp/tw-missing-cli-\(UUID().uuidString)")
+        do {
+            _ = try await runner.run(["x"])
+            Issue.record("expected cliFailed")
+        } catch let error as CoreBridgeError {
+            #expect(error == .cliFailed(command: "x", status: -1))
+        } catch {
+            Issue.record("unexpected error type: \(error)")
+        }
     }
 
     @Test func silentHangKilledAtDeadlineAndThrowsTimedOut() async throws {
@@ -230,16 +312,21 @@ final class FakeRunner: CommandLineRunning, @unchecked Sendable {
         // 64KB 管道即阻塞，永远写不出 DONE（旧实现顺序阻塞读=挂死）。
         // WHY 不直断 errText：stderr 显式丢弃防路径泄露（F13）；「子进程不被 stderr
         // 管道卡死」即读侧已消费 stderr 的可观侧面。
+        // WHY timeout 6s（批⑪放宽自 3s）：空闲机 dd 512KB 毫秒级，但套件并行期
+        // 机器负载尖峰（load>7 实测 3 连发超时假阳）会把进程fixture 推过紧预算
+        // ——只放宽预算，断言不变。
         let runner = try makeRunner(script: "dd if=/dev/zero bs=1024 count=512 1>&2\necho DONE", grace: 0.05)
-        let output = try await runner.runWithTimeout(["x"], timeout: 3, tolerate: [])
+        let output = try await runner.runWithTimeout(["x"], timeout: 6, tolerate: [])
         #expect(output == "DONE\n")
     }
 
     @Test func oversizedStdoutTruncatedAtOneMB() async throws {
         // e) 大输出截断面：>1MB 只累计 1MB，且子进程正常收场不误判超时
         // （读到 EOF 丢弃超额——封顶即 break 会让子进程被写满的管道卡死）
+        // WHY timeout 5s（批⑪放宽自 2s）：同 stderrOnly 用例——并行负载尖峰下
+        // 2MB dd 偶发越过 2s 预算成假阳；截断断言（封顶 + 过冲界）不变。
         let runner = try makeRunner(script: "dd if=/dev/zero bs=1024 count=2048", grace: 0.05)
-        let output = try await runner.runWithTimeout(["x"], timeout: 2, tolerate: [])
+        let output = try await runner.runWithTimeout(["x"], timeout: 5, tolerate: [])
         let bytes = Data(output.utf8).count
         #expect(bytes >= 1 << 20)
         #expect(bytes <= (1 << 20) + (80 << 10)) // 封顶 + 至多一个 64KB 分块过冲

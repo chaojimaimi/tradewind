@@ -133,7 +133,8 @@ struct CurrentNodeCard: View {
 
     private var modeBinding: Binding<String> {
         Binding(
-            get: { model.report?.mode ?? "rule" },
+            // 批⑪ c9（S8）：effective 口径——点击立即翻转（乐观值），65s 档等待期不回弹
+            get: { model.effectiveMode },
             set: { newValue in Task { await model.setMode(newValue) } }
         )
     }
@@ -196,7 +197,7 @@ struct ToggleGroupCard: View {
     private var systemProxyRow: some View {
         ToggleRow(
             icon: "globe", label: "系统代理",
-            note: "127.0.0.1:7897",
+            note: model.sysProxyNote, // 批⑪ c9（S7）：端口透传（可改端口不再显示错误事实）
             isOn: Binding(
                 // v0.4.7 effective 口径：点击立即翻转（乐观值），不等 networksetup 回读
                 get: { model.effectiveSysProxy },
@@ -383,27 +384,39 @@ private struct NodeList: View {
     var body: some View {
         switch NodeListLayout.layout(forCount: group?.nodes.count ?? 0) {
         case .fitAll:
-            rows
+            rows(lazy: false)
         case .fixedScroll:
             ScrollView(showsIndicators: true) {
-                rows
+                rows(lazy: true) // 批⑪ c10（P4）：百节点组视口外行不再全量建 body
             }
             .frame(height: NodeListLayout.scrollHeight)
         }
     }
 
-    private var rows: some View {
-        VStack(spacing: 2) {
-            ForEach(group?.nodes ?? []) { node in
-                // §13.2 c3：URLTest 组行不可点（内核按延迟自动切换）；其余组
-                // （Selector/Fallback 等）默认可点，selectable 缺省 true 零回归。
-                // onSelect 显式标签且置于 selectable 前（memberwise 形参序）：
-                // 尾闭包落在 selectable 之后属 backward matching deprecated 警告
-                NodeRow(node: node,
-                        selected: node.name == group?.currentNode,
-                        onSelect: { Task { await model.selectNode(node.name) } },
-                        selectable: group?.type != "URLTest")
+    /// 行装配（批⑪ c10，P4）：lazy 分支用 LazyVStack（>5 行滚动视口），fitAll 保持
+    /// VStack（少量行上惰性容器无收益）。
+    @ViewBuilder private func rows(lazy: Bool) -> some View {
+        if lazy {
+            LazyVStack(spacing: 2) {
+                rowsContent
             }
+        } else {
+            VStack(spacing: 2) {
+                rowsContent
+            }
+        }
+    }
+
+    private var rowsContent: some View {
+        ForEach(group?.nodes ?? []) { node in
+            // §13.2 c3：URLTest 组行不可点（内核按延迟自动切换）；其余组
+            // （Selector/Fallback 等）默认可点，selectable 缺省 true 零回归。
+            // onSelect 显式标签且置于 selectable 前（memberwise 形参序）：
+            // 尾闭包落在 selectable 之后属 backward matching deprecated 警告
+            NodeRow(node: node,
+                    selected: node.name == group?.currentNode,
+                    onSelect: { Task { await model.selectNode(node.name) } },
+                    selectable: group?.type != "URLTest")
         }
     }
 }
@@ -447,7 +460,7 @@ private struct NodeRow: View {
             // 「组」徽标标明类型（metacubexd 同类信息位）；2026-11-19 拍板
             // Auto（url-test）组自身形态保留现状，本批只做组成员识别
             if !node.isGroup {
-                Text(CountryFlag.flag(for: node.name))
+                Text(node.flag) // 批⑪ c10（P4）：读构建期预计算值，不再逐行扫描
                     .font(.system(size: 12.5))
                     .lineLimit(1)
             }

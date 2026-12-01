@@ -71,7 +71,8 @@ struct GatewayClient {
     func fetch(path: String) async throws -> Data {
         let (data, response) = try await session.data(for: makeRequest(path: path))
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw CoreBridgeError.cliFailed(command: "gateway \(path)")
+            // 网关 HTTP 非成功：无 CLI 退出码语义，哨兵 -1（批⑪ c9，S9）
+            throw CoreBridgeError.cliFailed(command: "gateway \(path)", status: -1)
         }
         return data
     }
