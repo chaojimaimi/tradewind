@@ -5,6 +5,8 @@
 package store
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -58,9 +60,29 @@ func WriteJSON(path string, in any) error {
 	return writeFileAtomic(path, data)
 }
 
-// writeFileAtomic 先写同目录临时文件再 rename，保证读者要么看到旧完整内容、要么看到新完整内容。
+// randomTmpSuffix 生成 16 字节 crypto/rand 的 hex 串，作并发安全的临时文件名后缀。
+func randomTmpSuffix() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// writeFileAtomic 先写同目录随机名临时文件再 rename，保证读者要么看到旧完整内容、
+// 要么看到新完整内容。
+// WHY 随机 tmp 名（批⑩ P2-7a）：固定 path+".tmp" 在并发写者下互踩——后写者的
+// O_TRUNC 清掉先写者尚未 rename 的内容（半截文件进正位），失败清理还会把别人的
+// tmp 从脚下删掉；随机名让每个写者只碰自己的 tmp，失败路径也只清自己那份。
+// WHY rename 前 f.Sync()：rename 只保证目录项原子替换，不保证数据落盘——断电后
+// 可能出现"新名字指向从未落盘的页缓存内容"。fsync（数据+元数据）压盘后再 rename，
+// 任一时刻掉电文件都完整。
 func writeFileAtomic(path string, data []byte) error {
-	tmp := path + ".tmp"
+	suffix, err := randomTmpSuffix()
+	if err != nil {
+		return fmt.Errorf("store: tmp name: %w", err)
+	}
+	tmp := path + "." + suffix + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, filePerm)
 	if err != nil {
 		return fmt.Errorf("store: create %s: %w", tmp, err)
@@ -69,6 +91,12 @@ func writeFileAtomic(path string, data []byte) error {
 		f.Close()
 		os.Remove(tmp)
 		return fmt.Errorf("store: write %s: %w", tmp, err)
+	}
+	// fsync 必须在 close 前做：Sync 作用于尚未关闭的 fd
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return fmt.Errorf("store: sync %s: %w", tmp, err)
 	}
 	if err := f.Close(); err != nil {
 		os.Remove(tmp)
