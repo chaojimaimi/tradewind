@@ -154,7 +154,9 @@ var gatewayReachable = func(port int) bool {
 
 // gatewayPortFor 按已加载的 state 取「当前会话实际监听的网关端口」（批⑨ P1-2）：
 // state 有记录用记录；0（刚 cleanup 的启动期 / 旧守护写的 state / 未运行 / 单元夹具）
-// 回退 settings.gateway_port——与批⑨前逐位一致。
+// 回退 settings.gateway_port——与批⑨前逐位一致。批⑪ P9 起 status 链路持有 state
+// 快照直接调本函数（免重复 LoadState）；LoadState 失败的一方传零值 state，0 回退
+// 与旧「读失败回退 settings」语义逐位一致。
 func gatewayPortFor(st store.State, settings store.Settings) int {
 	if st.GatewayPort > 0 {
 		return st.GatewayPort
@@ -162,7 +164,7 @@ func gatewayPortFor(st store.State, settings store.Settings) int {
 	return settings.GatewayPort
 }
 
-// runningGatewayPort 同 gatewayPortFor，供未持有 state 的调用点（自行 LoadState）。
+// runningGatewayPort 供未持有 state 的调用点（自行 LoadState）。
 func runningGatewayPort(home paths.Home, settings store.Settings) int {
 	st, err := store.LoadState(home)
 	if err != nil {

@@ -16,6 +16,17 @@ import (
 // healthProbeTimeout 是 status 探测内核 /version 的超时。
 const healthProbeTimeout = 2 * time.Second
 
+// statusInputs 是单次 status 的盘面快照（批⑪ P9）：Status 一次读齐 state/settings/
+// index，StatusReport 与 --json 投影全程复用——消灭同一命令内的重复 LoadState/
+// LoadSettings/LoadIndex（原实现单次 status --json 最多读盘 8 次）。
+type statusInputs struct {
+	st       store.State
+	settings store.Settings
+	idx      store.Index
+	hasSet   bool // settings 读成功（Status 读失败时 StatusReport 降级自读）
+	hasIdx   bool // index 读成功
+}
+
 // Report 是 status 概览。Zero 值安全。
 type Report struct {
 	Desired     string
@@ -33,6 +44,9 @@ type Report struct {
 	SysProxyLastRestore  int64
 	Profile              string
 	Traffic              string
+	// inputs 是 Status 注入的盘面快照（批⑪ P9，未导出：不影响 JSON 与命名字面量
+	// 构造）。nil=直构 Report（外部调用方/测试）→ StatusReport 降级自读盘。
+	inputs *statusInputs
 }
 
 // ExitCode 供脚本判断（M0-plan §4）：0 正常 / 1 内核异常（desired=running 但不可达）。
@@ -59,11 +73,24 @@ func Status(home paths.Home) (Report, error) {
 		SysProxyHijackEvents: st.SysProxy.HijackEvents,
 		SysProxyLastRestore:  st.SysProxy.LastRestore,
 	}
+	// 批⑪ P9：state/settings/index 各读一次注入快照，--json 链路全程复用
+	in := &statusInputs{st: st}
+	if idx, err := store.LoadIndex(home); err == nil {
+		in.idx, in.hasIdx = idx, true
+	}
+	if settings, err := store.LoadSettings(home); err == nil {
+		in.settings, in.hasSet = settings, true
+	}
+	r.inputs = in
 	if st.SysProxy.Applied {
 		r.SysProxy = fmt.Sprintf("applied (%d services backed up)", len(st.SysProxy.Services))
 	}
-	r.CoreVersion, r.CoreHealthy = probeCore(home)
-	r.Profile, r.Traffic = currentProfile(home)
+	r.CoreVersion, r.CoreHealthy = probeCoreWith(home, st)
+	if in.hasIdx {
+		r.Profile, r.Traffic = currentProfileFrom(in.idx)
+	} else {
+		r.Profile = "(index unreadable)"
+	}
 	return r, nil
 }
 
@@ -111,6 +138,10 @@ type StatusJSON struct {
 	Tun      statusTunJSON      `json:"tun"`
 	Profile  statusProfileJSON  `json:"profile"`
 	PanelURL string             `json:"panel_url"`
+	// MixedPort 是壳系统代理副注的数据源（批⑪ S7）。旧 CLI 无此键 → 壳按
+	// optional 解码（版本偏斜兼容）；0=未知（settings 不可得的极端态），壳侧
+	// 必须 p > 0 才渲染地址。
+	MixedPort int `json:"mixed_port"`
 	// Updates 统一更新中心投影（批⑧）。指针 + omitempty：从未检查过（旧 state）
 	// 不输出该节——旧 CLI 输出形态零回归基线；投影剥离 notified_tag 簿记。
 	Updates *updatesCheckJSON `json:"updates,omitempty"`
@@ -118,10 +149,28 @@ type StatusJSON struct {
 
 // StatusReport 组装机器可读状态。只读：panel 凭据走只读访问器，
 // 绝不因 status 而生成 token 文件；panel 不可用 → panel_url=""（非错误）。
+// 批⑪ P9：state/settings/index 优先复用 Status 注入的 r.inputs 快照（非 nil 且
+// hasSet/hasIdx）；无快照（Report{} 直构）降级自读盘，行为不变。
 func StatusReport(home paths.Home, r Report) (StatusJSON, error) {
-	mode, err := currentMode(home)
+	var settings store.Settings
+	if r.inputs != nil && r.inputs.hasSet {
+		settings = r.inputs.settings
+	} else {
+		var err error
+		settings, err = store.LoadSettings(home)
+		if err != nil {
+			return StatusJSON{}, err
+		}
+	}
+	mode, err := currentModeFrom(settings)
 	if err != nil {
 		return StatusJSON{}, err
+	}
+	st := store.State{}
+	if r.inputs != nil {
+		st = r.inputs.st
+	} else if loaded, err := store.LoadState(home); err == nil {
+		st = loaded
 	}
 	out := StatusJSON{
 		Core: statusCoreJSON{Running: r.CoreHealthy, PID: r.PID, Version: r.CoreVersion},
@@ -131,37 +180,41 @@ func StatusReport(home paths.Home, r Report) (StatusJSON, error) {
 			Form: r.SysProxyForm, HijackEvents: r.SysProxyHijackEvents,
 			LastRestore: r.SysProxyLastRestore,
 		},
+		MixedPort: settings.MixedPort,
 	}
 	// tun 三态（批⑥ §4）：Running 以 core.sock 健康为据（TUN 形态下即服务托管
 	// root core；settings 说开但 sock 不可达 = 服务异常态，壳据此提示）
-	if settings, err := store.LoadSettings(home); err == nil {
-		out.Tun = statusTunJSON{Enabled: settings.TunEnabled, Running: settings.TunEnabled && r.CoreHealthy}
-	}
-	if idx, err := store.LoadIndex(home); err == nil {
+	out.Tun = statusTunJSON{Enabled: settings.TunEnabled, Running: settings.TunEnabled && r.CoreHealthy}
+	// 批⑪ S7：mixed_port 透传（壳系统代理副注 127.0.0.1:<port> 的数据源）
+	if r.inputs != nil && r.inputs.hasIdx {
+		if item, ok := r.inputs.idx.CurrentItem(); ok {
+			out.Profile = statusProfileJSON{UID: item.UID, Name: item.Name}
+		}
+	} else if idx, err := store.LoadIndex(home); err == nil {
 		if item, ok := idx.CurrentItem(); ok {
 			out.Profile = statusProfileJSON{UID: item.UID, Name: item.Name}
 		}
 	}
 	// updates 投影（批⑧）：state 从未检查过（Updates=nil）→ 节整体缺省；
 	// 读失败静默降级（status 只读如实上报，同 tun/index 先例）
-	if st, err := store.LoadState(home); err == nil && st.Updates != nil {
+	if st.Updates != nil {
 		view := projectUpdates(st.Updates)
 		out.Updates = &view
 	}
-	out.PanelURL = panelURLIfReachable(home)
+	out.PanelURL = panelURLIfReachableWith(home, settings, st)
 	return out, nil
 }
 
-// panelURLIfReachable 网关可达时返回入口 URL（含端口与 token），否则空串。
+// panelURLIfReachableWith 网关可达时返回入口 URL（含端口与 token），否则空串。
+// 批⑪ P9：已持有 settings/state 的 status 链路复用本形态，不再各自重复 Load。
 // WHY 静默降级：status 的职责是如实上报，panel 关闭不是 status 的错误。
 // 端口用运行端口（批⑨ P1-2 runningGatewayPort）：壳数据面在改端口未重启期间
 // 仍要拿「实际在监听」的旧端口，新端口要等重启后 postHandshake 记入 state。
-func panelURLIfReachable(home paths.Home) string {
-	settings, err := store.LoadSettings(home)
-	if err != nil || !settings.PanelEnabled || !uiDirReady(home) {
+func panelURLIfReachableWith(home paths.Home, settings store.Settings, st store.State) string {
+	if !settings.PanelEnabled || !uiDirReady(home) {
 		return ""
 	}
-	gwPort := runningGatewayPort(home, settings)
+	gwPort := gatewayPortFor(st, settings)
 	if !gatewayReachable(gwPort) {
 		return ""
 	}
@@ -170,6 +223,19 @@ func panelURLIfReachable(home paths.Home) string {
 		return ""
 	}
 	return fmt.Sprintf("http://127.0.0.1:%d/ui/%s/", gwPort, token)
+}
+
+// panelURLIfReachable 网关可达时返回入口 URL（无快照调用方的自读形态）。
+func panelURLIfReachable(home paths.Home) string {
+	settings, err := store.LoadSettings(home)
+	if err != nil {
+		return ""
+	}
+	st, err := store.LoadState(home)
+	if err != nil {
+		st = store.State{}
+	}
+	return panelURLIfReachableWith(home, settings, st)
 }
 
 // MarshalStatusJSON 序列化（缩进关闭，壳按 stdout 单行 JSON 解析）。
@@ -181,10 +247,10 @@ func MarshalStatusJSON(out StatusJSON) (string, error) {
 	return string(data), nil
 }
 
-// probeCore 经 unix socket 探测内核健康；sock 不存在或请求失败即不健康。
-// 路径按当前会话形态分流（批⑥b §4.3：TUN 形态拨服务的代理入口）。
-func probeCore(home paths.Home) (version string, healthy bool) {
-	sock := coreSockPath(home)
+// probeCoreWith 按 state 快照的会话形态探测内核健康（批⑪ P9：status 链路复用
+// 已读的 state，免 coreSockPath→coreInTunForm 再读一次盘）。
+func probeCoreWith(home paths.Home, st store.State) (version string, healthy bool) {
+	sock := formSockPath(st.Core.Tun, home)
 	if _, err := os.Stat(sock); err != nil {
 		return "", false
 	}
@@ -198,12 +264,19 @@ func probeCore(home paths.Home) (version string, healthy bool) {
 	return v, true
 }
 
-// currentProfile 返回当前订阅与流量摘要行。
-func currentProfile(home paths.Home) (profile, traffic string) {
-	idx, err := store.LoadIndex(home)
+// probeCore 经 unix socket 探测内核健康；sock 不存在或请求失败即不健康。
+// 路径按当前会话形态分流（批⑥b §4.3：TUN 形态拨服务的代理入口）。
+// 批⑪ P9：保留为无快照调用方（version.go VersionReport）的兜底形态。
+func probeCore(home paths.Home) (version string, healthy bool) {
+	st, err := store.LoadState(home)
 	if err != nil {
-		return "(index unreadable)", ""
+		st = store.State{} // 读失败按非 TUN 形态（coreInTunForm 同口径）
 	}
+	return probeCoreWith(home, st)
+}
+
+// currentProfileFrom 从索引快照返回当前订阅与流量摘要行（批⑪ P9 拆纯函数）。
+func currentProfileFrom(idx store.Index) (profile, traffic string) {
 	item, ok := idx.CurrentItem()
 	if !ok {
 		return "(none)", ""

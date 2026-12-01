@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -154,6 +155,106 @@ func TestStatusJSONGuardKeys(t *testing.T) {
 	line2, _ := MarshalStatusJSON(out2)
 	if strings.Contains(line2, `"form"`) || strings.Contains(line2, `"hijack_events"`) || strings.Contains(line2, `"last_restore"`) {
 		t.Fatalf("legacy state must omit guard keys: %s", line2)
+	}
+}
+
+// TestStatusJSONMixedPort 批⑪ S7(Go)（T4）：status --json 顶层透出 mixed_port
+// （壳系统代理副注数据源）；默认 7897，定制值透传。旧壳对未知键 optional 兼容。
+func TestStatusJSONMixedPort(t *testing.T) {
+	build := func(t *testing.T, mixedPort int) StatusJSON {
+		t.Helper()
+		home := paths.Home(stubSocketDir(t))
+		settings := store.DefaultSettings()
+		settings.MixedPort = mixedPort
+		if err := store.SaveSettings(home, settings); err != nil {
+			t.Fatal(err)
+		}
+		r, err := Status(home)
+		if err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		out, err := StatusReport(home, r)
+		if err != nil {
+			t.Fatalf("StatusReport: %v", err)
+		}
+		return out
+	}
+	if got := build(t, store.DefaultMixedPort); got.MixedPort != store.DefaultMixedPort {
+		t.Fatalf("mixed_port default = %d, want %d", got.MixedPort, store.DefaultMixedPort)
+	}
+	if got := build(t, 17897); got.MixedPort != 17897 {
+		t.Fatalf("mixed_port custom = %d, want 17897", got.MixedPort)
+	}
+	line, err := MarshalStatusJSON(build(t, 17897))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(line, `"mixed_port":17897`) {
+		t.Fatalf("status --json missing mixed_port key: %s", line)
+	}
+}
+
+// TestStatusReportUsesSnapshotWhenInputsPresent 批⑪ P9（T5）：Status 注入的单次
+// 盘面快照（state/settings/index）必须被 StatusReport 全程复用——删掉盘上文件后
+// 仍成功且值来自快照；Report{} 无快照时降级读盘（缺文件=零值默认，行为同旧）。
+func TestStatusReportUsesSnapshotWhenInputsPresent(t *testing.T) {
+	home := paths.Home(stubSocketDir(t))
+	settings := store.DefaultSettings()
+	settings.Mode = "global"
+	settings.MixedPort = 17897
+	settings.TunEnabled = true
+	if err := store.SaveSettings(home, settings); err != nil {
+		t.Fatal(err)
+	}
+	seedIndex(t, home, nil)
+	st := store.DefaultState()
+	st.Core = store.CoreState{Desired: store.DesiredRunning, PID: 4242, Generation: 1}
+	if err := store.SaveState(home, st); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := Status(home)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	// 对照：无快照 Report{} 走读盘，值与盘面一致
+	out, err := StatusReport(home, Report{})
+	if err != nil {
+		t.Fatalf("StatusReport(no inputs): %v", err)
+	}
+	if out.Mode != "global" || out.MixedPort != 17897 || out.Profile.UID != "old01" {
+		t.Fatalf("disk path = mode %q mixed_port %d profile %+v, want snapshot-visible values", out.Mode, out.MixedPort, out.Profile)
+	}
+	if !out.Tun.Enabled {
+		t.Fatalf("disk path tun = %+v, want enabled", out.Tun)
+	}
+
+	// 删除盘上文件：快照臂必须照常成功且值来自快照（读盘会得到零值默认）
+	if err := os.Remove(home.SettingsFile()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(home.IndexFile()); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := StatusReport(home, r)
+	if err != nil {
+		t.Fatalf("StatusReport(snapshot) after files removed: %v", err)
+	}
+	if snap.Mode != "global" || snap.MixedPort != 17897 || snap.Profile.UID != "old01" || snap.Profile.Name != "old" {
+		t.Fatalf("snapshot = mode %q mixed_port %d profile %+v, want values from injected inputs",
+			snap.Mode, snap.MixedPort, snap.Profile)
+	}
+	if !snap.Tun.Enabled || snap.Tun.Running {
+		t.Fatalf("snapshot tun = %+v, want enabled from settings and not running (core deleted)", snap.Tun)
+	}
+	// 降级臂：无快照 + 文件已删 → 读盘得到零值默认（证明确实在读盘）
+	disk, err := StatusReport(home, Report{})
+	if err != nil {
+		t.Fatalf("StatusReport(no inputs, files removed): %v", err)
+	}
+	if disk.Mode != store.DefaultMode || disk.MixedPort != store.DefaultMixedPort || disk.Profile.UID != "" {
+		t.Fatalf("degraded path = mode %q mixed_port %d profile %+v, want disk defaults (zero values)",
+			disk.Mode, disk.MixedPort, disk.Profile)
 	}
 }
 

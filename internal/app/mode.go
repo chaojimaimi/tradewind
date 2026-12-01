@@ -81,12 +81,9 @@ func validMode(mode string) bool {
 	return false
 }
 
-// currentMode 返回 settings 中的当前模式（供 status --json 复用）。
-func currentMode(home paths.Home) (string, error) {
-	settings, err := store.LoadSettings(home)
-	if err != nil {
-		return "", err
-	}
+// currentModeFrom 从 settings 取当前模式（批⑪ P9 拆纯函数：status 单快照路径
+// 持有 settings 复用，免重复读盘）。
+func currentModeFrom(settings store.Settings) (string, error) {
 	if !validMode(settings.Mode) {
 		return "", errors.New("app: settings mode is invalid")
 	}
