@@ -26,6 +26,13 @@ const (
 	maxRequestLine     = 4096
 )
 
+// acceptRetryBase/acceptRetryMax 是 Accept 临时错误的重试退避缝：生产 50ms 起指数
+// 倍增封顶 5s；测试改 1ms（t.Cleanup 还原；本包测试不用 t.Parallel——包级变量）。
+var (
+	acceptRetryBase = 50 * time.Millisecond
+	acceptRetryMax  = 5 * time.Second
+)
+
 // ServerConfig 是服务运行锚（生产=DefaultServerConfig；测试注入 /tmp 短路径，F19）。
 type ServerConfig struct {
 	SockPath   string
@@ -81,6 +88,9 @@ type Server struct {
 	// 桩内核的 FAKE_CORE_MODE 等测试模式靠环境变量读取）。绝不在生产路径拼接
 	// os.Environ()：SKIP_SAFE_PATH_CHECK 一旦经 launchctl setenv 带入即全线失守（M8）。
 	coreEnv func(ConfigFile) []string
+	// netListen 监听器创建缝（批⑨ P1-4/T9）：生产=nil → listen() 用 net.Listen；
+	// 测试注入脚本化监听器驱动 Run 的 accept 致命退出路径，不起真 socket。
+	netListen func(network, addr string) (net.Listener, error)
 }
 
 // NewServer 构造服务。
@@ -124,15 +134,24 @@ func (s *Server) Run(ctx context.Context) error {
 		return err
 	}
 	svcOutf("service: listening on %s (allowed_uids=%v)", s.cfg.SockPath, s.conf.AllowedUIDs)
-	go s.acceptLoop(ln)
-	<-ctx.Done()
-	svcOutf("service: shutting down...")
-	s.stopCore()
-	s.broker.close() // 幂等：stopCore 已关过则 no-op（批⑥b §4.3）
-	_ = ln.Close()
-	// sock 清理：mihomo 退出不 unlink 的残留由控制进程收敛（Manager 同语义）
-	_ = os.Remove(s.cfg.SockPath)
-	return nil
+	fatal := make(chan error, 1)
+	go s.acceptLoop(ln, fatal)
+	select {
+	case <-ctx.Done():
+		svcOutf("service: shutting down...")
+		s.stopCore()
+		s.broker.close() // 幂等：stopCore 已关过则 no-op（批⑥b §4.3）
+		_ = ln.Close()
+		// sock 清理：mihomo 退出不 unlink 的残留由控制进程收敛（Manager 同语义）
+		_ = os.Remove(s.cfg.SockPath)
+		return nil
+	case err := <-fatal:
+		// 崩溃语义（批⑨ P1-4，方案 R6）：不停核、不清理——root 内核自成进程组，在
+		// 进程退出到 launchd 拉起新实例的窗口内继续转发；新实例 adoptOrphans 回收孤儿
+		// 并按快照重拉（秒级中断后收敛）、listen 清残留 sock。返回错误 → RunCLI →
+		// exit 1 → launchd KeepAlive 拉起（F13）。
+		return err
+	}
 }
 
 // listen 清残留 sock 后监听并收敛 0666（白名单外的 uid 能 connect 但被 getpeereid
@@ -141,7 +160,11 @@ func (s *Server) listen() (net.Listener, error) {
 	if err := os.Remove(s.cfg.SockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("service: remove stale sock: %w", err)
 	}
-	ln, err := net.Listen("unix", s.cfg.SockPath)
+	dial := s.netListen
+	if dial == nil {
+		dial = net.Listen
+	}
+	ln, err := dial("unix", s.cfg.SockPath)
 	if err != nil {
 		return nil, fmt.Errorf("service: listen %s: %w", s.cfg.SockPath, err)
 	}
@@ -152,21 +175,57 @@ func (s *Server) listen() (net.Listener, error) {
 	return ln, nil
 }
 
+// isTemporaryAcceptError 判定 Accept 错误是否可退避重试：镜像 darwin Errno
+// Temporary() 的经典集合（资源暂时不可用/系统中断/超时），外加连接级瞬断
+// ECONNABORTED/ECONNRESET——对端在 accept 前 reset/abort 不该杀监听者。用 errors.Is
+// 逐目标判而不用已弃用的 Temporary()：后者在 net.OpError 等包装错误上不可靠，
+// errors.Is 对包装链逐一解包（裸 Errno 与包装错误都命中）。
+func isTemporaryAcceptError(err error) bool {
+	for _, target := range []error{
+		syscall.EINTR, syscall.EMFILE, syscall.ENFILE, syscall.EAGAIN, syscall.EWOULDBLOCK,
+		syscall.ETIMEDOUT, syscall.ECONNABORTED, syscall.ECONNRESET,
+	} {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
 // acceptLoop 接受循环：每连接一个 goroutine（生命周期由 handleConn 的 defer Close
-// 与读超时兜底）。
-func (s *Server) acceptLoop(ln net.Listener) {
+// 与读超时兜底）。批⑨ P1-4：Accept 错误三分类——关停（net.ErrClosed / rootCtx 已
+// 取消）静默返回；临时错误退避重试（每次失败 svcErrf 留痕，指数退避封顶
+// acceptRetryMax）；其余为致命错误：svcErrf 后经 fatal 通知 Run 返回错误（进程
+// exit 1 → launchd 拉起），绝不再像旧实现那样静默 return 让进程活着却永远收不到
+// 连接（控制面聋死，F13）。
+func (s *Server) acceptLoop(ln net.Listener, fatal chan<- error) {
+	backoff := acceptRetryBase
 	for {
 		conn, err := ln.Accept()
-		if err != nil {
-			select {
-			case <-s.rootCtx.Done():
-				return // 正常关停（Run 关闭 listener）
-			default:
-			}
-			svcErrf("service: accept: %v", err)
-			return
+		if err == nil {
+			go s.handleConn(conn)
+			backoff = acceptRetryBase
+			continue
 		}
-		go s.handleConn(conn)
+		if errors.Is(err, net.ErrClosed) || s.rootCtx.Err() != nil {
+			return // 正常关停（Run 关闭 listener / ctx 取消）
+		}
+		if isTemporaryAcceptError(err) {
+			svcErrf("service: accept transient error (retry in %s): %v", backoff, err)
+			select {
+			case <-time.After(backoff):
+			case <-s.rootCtx.Done():
+				return
+			}
+			backoff = min(2*backoff, acceptRetryMax)
+			continue
+		}
+		svcErrf("service: accept fatal error: %v", err)
+		select {
+		case fatal <- fmt.Errorf("service: accept: %w", err):
+		default: // Run 已不在等待（缓冲 1 被占）——不阻塞退出
+		}
+		return
 	}
 }
 
