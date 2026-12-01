@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// CLI 进程执行抽象（测试注入 fake，绝不真拉 tradewind 进程）。
@@ -60,11 +61,22 @@ enum CLIPath {
     }
 }
 
-/// 真实 CLI 执行器：同步 Process + 有界等待（10s 超时后 SIGKILL，绝不挂死壳）。
+/// 真实 CLI 执行器：同步 Process + 有界等待（超时 SIGTERM→宽限→SIGKILL，绝不挂死壳）。
 struct CommandLineRunner: CommandLineRunning {
     let executablePath: String
+    /// SIGTERM→SIGKILL 升级的宽限窗（batch10 §2.10 缝：生产 2s，测试注入毫秒级）。
+    let gracePeriod: TimeInterval
     /// 控制面操作的安全上限；status/select 等本机 socket 操作毫秒级即可
     static let defaultTimeout: TimeInterval = 10
+    /// SIGKILL 升级前的 SIGTERM 宽限（batch10 §2.10②：给优雅收尾留 2s）。
+    static let defaultGracePeriod: TimeInterval = 2
+
+    /// gracePeriod 默认值使既有调用点（CoreBridge.live 等）零改动；
+    /// 测试经该参数注入毫秒级宽限（batch10 §2.10 可注入缝）。
+    init(executablePath: String, gracePeriod: TimeInterval = CommandLineRunner.defaultGracePeriod) {
+        self.executablePath = executablePath
+        self.gracePeriod = gracePeriod
+    }
 
     /// async 包装：fork/exec + 忙等整体卸到后台线程（WHY v0.4.6，2026-11-19 用户反馈
     /// 点开 popover/开关 sysproxy 明显卡顿根治——调用方全在 @MainActor，同步实现曾把
@@ -89,7 +101,12 @@ struct CommandLineRunner: CommandLineRunning {
     }
 
     /// 同步实现体（仅经 detached 任务在后台线程执行，非隔离）。
-    /// stdin 非空时经管道写入（异步派发写侧：大内容不阻塞读侧，防管道缓冲死锁）。
+    /// 有界执行（batch10 §2.10 / F12）：①stdout/stderr 各起专用串行队列读循环，
+    /// 阻塞读只困住自己管道（旧实现 availableData 在主等待线程阻塞读，deadline
+    /// 只在两次阻塞之间生效，静默子进程=超时失效壳挂死）；②主等待到 deadline →
+    /// SIGTERM → gracePeriod 仍活 → SIGKILL → waitUntilExit（旧实现 SIGTERM 后
+    /// 无界等待，忽略 SIGTERM 的子进程=壳永久挂起）；③读循环有界 join。
+    /// timedOut 抛出语义、协议超时档、stderr 丢弃纪律均不变（R9 契约面）。
     private func runBlocking(_ args: [String], tolerate: Set<Int32>, timeout: TimeInterval,
                              stdin: String? = nil) throws -> String {
         let process = Process()
@@ -99,71 +116,124 @@ struct CommandLineRunner: CommandLineRunning {
         let stderr = Pipe()
         process.standardOutput = stdout
         process.standardError = stderr
-        var inputHandle: FileHandle?
-        var stdinData: Data?
         if let stdin, !stdin.isEmpty {
             let inputPipe = Pipe()
             process.standardInput = inputPipe
-            stdinData = Data(stdin.utf8)
-            inputHandle = inputPipe.fileHandleForWriting
+            dispatchStdin(Data(stdin.utf8), to: inputPipe.fileHandleForWriting)
         }
         do {
             try process.run()
         } catch {
             throw CoreBridgeError.cliFailed(command: args.first ?? "tradewind")
         }
-        if let inputHandle, let data = stdinData {
-            // 异步派发写侧：进程读侧未消费时大内容不阻塞主读循环（管道缓冲死锁防御）。
-            // WHY try?：非 throwing write(_:) 遇 EPIPE（进程早退已关读侧，典型=
-            // 65s 超时被 terminate）抛 NSFileHandleOperationException，GCD 闭包内
-            // 未捕获 ObjC 异常直接终止 app（code-reviewer P2-3）
-            DispatchQueue.global(qos: .userInitiated).async {
-                try? inputHandle.write(contentsOf: data)
-                inputHandle.closeFile()
-            }
+        // 父侧写端即刻关闭：EOF=所有写端关闭，父侧从不写子进程的 stdout/stderr，
+        // 不关则子进程死后读循环可能永远等不到 EOF（Pipe 对象保活写端句柄）。
+        stdout.fileHandleForWriting.closeFile()
+        stderr.fileHandleForWriting.closeFile()
+        let stdoutBox = PipeBox(handle: stdout.fileHandleForReading)
+        let stderrBox = PipeBox(handle: stderr.fileHandleForReading)
+        let readers = DispatchGroup()
+        startReader(group: readers, box: stdoutBox, label: "tradewind.stdout-reader")
+        startReader(group: readers, box: stderrBox, label: "tradewind.stderr-reader")
+
+        let timedOut = awaitExitOrEscalate(process, timeout: timeout)
+        // ③ join 读循环：进程已死则 EOF 立即到达；上限=宽限+排空裕量（落在整体
+        // deadline+grace 界内），防「子进程的子进程继承写端存活」的极端形态挂死 join。
+        _ = readers.wait(timeout: .now() + gracePeriod + 0.5)
+        if timedOut {
+            throw CoreBridgeError.timedOut(command: args.first ?? "tradewind")
         }
-        let output = readAll(stdout, timeout: timeout)
-        let errText = readAll(stderr, timeout: timeout)
-        try waitForExitOrKill(process, timeout: timeout, command: args.first ?? "tradewind")
         if process.terminationStatus != 0 && !tolerate.contains(process.terminationStatus) {
             throw CoreBridgeError.cliFailed(command: args.first ?? "tradewind")
         }
-        _ = errText // 错误信息不进壳日志/弹窗：可能含本机路径（错误信息不泄露内部细节）
-        return output
+        _ = stderrBox.text // 错误信息不进壳日志/弹窗：可能含本机路径（错误信息不泄露内部细节）
+        return stdoutBox.text
     }
 
     // MARK: 进程 IO 与生命周期（私有，函数 ≤50 行）
 
-    /// 有界读管道：到点返回已读内容（status 输出为单行 JSON，量小即时）。
-    private func readAll(_ pipe: Pipe, timeout: TimeInterval) -> String {
-        let handle = pipe.fileHandleForReading
-        let deadline = Date().addingTimeInterval(timeout)
-        var data = Data()
-        while Date() < deadline {
-            let chunk = handle.availableData
-            if chunk.isEmpty { break } // EOF
-            data.append(chunk)
-            if data.count > 1 << 20 { break } // 控制面输出不应超 1MB，防御异常输出
+    /// stdin 异步派发写侧（原样保留，§2.10④）：进程读侧未消费时大内容不阻塞读侧
+    /// （管道缓冲死锁防御）。WHY try?：非 throwing write(_:) 遇 EPIPE（进程早退
+    /// 已关读侧，典型=超时被 terminate）抛 NSFileHandleOperationException，GCD 闭包内
+    /// 未捕获 ObjC 异常直接终止 app（code-reviewer P2-3）。
+    private func dispatchStdin(_ data: Data, to handle: FileHandle) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            try? handle.write(contentsOf: data)
+            handle.closeFile()
         }
-        return String(data: data, encoding: .utf8) ?? ""
     }
 
-    /// terminate() 发 SIGTERM（注释修正，c2 审查 P2：旧注释误写 SIGKILL——SIGTERM
-    /// 对 CLI 的 mutation.lock flock 释放语义相同，进程死亡锁即解）。
-    /// 超时抛 timedOut：写编排可能已部分生效（settings.yaml 先落盘后 reload），
-    /// 消费方不得按普通失败回退乐观回显。
-    private func waitForExitOrKill(_ process: Process, timeout: TimeInterval, command: String) throws {
+    /// 专用串行队列读循环（§2.10①）：readData(ofLength:) 分块到 EOF。封顶后继续
+    /// 读到 EOF 但丢弃超额（旧 readAll 在封顶处 break——子进程被自己写满的管道
+    /// 卡死，正常大输出必被误判超时；读到 EOF 让其自然收场，累计仍封顶 1MB）。
+    private func startReader(group: DispatchGroup, box: PipeBox, label: String) {
+        group.enter()
+        DispatchQueue(label: label, qos: .userInitiated).async {
+            box.drainToEOF(chunkBytes: Self.readChunkBytes, capBytes: Self.maxPipeBytes)
+            group.leave()
+        }
+    }
+
+    /// 主等待 + 杀伤升级（§2.10②）：deadline 内 20ms 轮询；到点 terminate()
+    /// （SIGTERM——对 CLI 的 mutation.lock flock 释放语义相同，进程死亡锁即解，
+    /// c2 审查 P2 注释修正）→ gracePeriod 内仍活 → kill(SIGKILL) 强杀兜底
+    /// （F12 根因②：忽略 SIGTERM 的子进程不再能挂死壳）→ waitUntilExit。
+    /// 返回是否超时；timedOut 语义不变（写编排可能已部分生效——settings.yaml
+    /// 先落盘后 reload，消费方不得按普通失败回退乐观回显），抛点统一移到读循环
+    /// join 之后（资源确定性收尾）。
+    private func awaitExitOrEscalate(_ process: Process, timeout: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while process.isRunning && Date() < deadline {
             usleep(20_000)
         }
+        guard process.isRunning else { return false }
+        process.terminate() // SIGTERM
+        let graceDeadline = Date().addingTimeInterval(gracePeriod)
+        while process.isRunning && Date() < graceDeadline {
+            usleep(5_000)
+        }
         if process.isRunning {
-            process.terminate()
-            process.waitUntilExit()
-            throw CoreBridgeError.timedOut(command: command)
+            // SIGTERM 无效时强杀；进程恰在判定与调用之间退出则 kill 返回 -1，无害
+            kill(process.processIdentifier, SIGKILL)
         }
         process.waitUntilExit()
+        return true
     }
+
+    /// 管道读缓冲 + 读循环宿主：读队列独占 handle 与累计的写，主线程 join 后读
+    /// text（group.wait 先行建立 happens-before，锁兜底互斥）；@unchecked Sendable
+    /// 合规跨队列捕获（FakeRunner 同款形态）。
+    private final class PipeBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        private let handle: FileHandle
+
+        init(handle: FileHandle) {
+            self.handle = handle
+        }
+
+        /// 分块阻塞读到 EOF（专用队列上执行，阻塞只困住本管道）；封顶后丢弃超额。
+        func drainToEOF(chunkBytes: Int, capBytes: Int) {
+            while true {
+                let chunk = handle.readData(ofLength: chunkBytes)
+                if chunk.isEmpty { break } // EOF
+                lock.withLock {
+                    guard data.count < capBytes else { return } // 单管道封顶 1MB（防御异常输出）
+                    data.append(chunk)
+                }
+            }
+        }
+
+        /// 解码失败回空串（旧 readAll 同款语义，契约面不变）。
+        var text: String {
+            lock.withLock { String(data: data, encoding: .utf8) ?? "" }
+        }
+    }
+
+    /// 读循环分块大小（64KB：管道缓冲量级，块数少且不占过多内存）。
+    private static let readChunkBytes = 64 << 10
+    /// 单管道累计封顶（控制面输出不应超 1MB，防御异常输出，旧 readAll 同款上限）。
+    private static let maxPipeBytes = 1 << 20
 }
 
 /// 控制面桥（M2-plan §2.1）：壳全部启停/切换/模式操作走 CLI 子进程，
@@ -360,7 +430,7 @@ final class CoreBridge {
         _ = try await runner.runWithTimeout(args, timeout: Self.writeTimeout)
     }
 
-    /// `subs rename <target> <new_name>`：订阅卡 ✎ 改名（纯索引写，Go 不触发
+    /// `subs rename <target> <new_name>`：订阅卡 ✎ 重命名（纯索引写，Go 不触发
     /// reload）。WHY 与 cmdSubs rename 直取形态对应——rename 无 flag 项，壳侧
     /// 全位置参数传四元素数组，subsAdd 的 flags 前置教训不适用； newName 以
     /// "-" 开头也不会被误解析（Go 侧不经 flag.FlagSet）。

@@ -162,6 +162,90 @@ final class FakeRunner: CommandLineRunning, @unchecked Sendable {
     }
 }
 
+/// batch10 §2.10（T15）：runBlocking 有界执行的进程级 fixture 测试。
+/// fixture = /bin/sh 临时脚本，经 CommandLineRunner(executablePath:) 注入（F13 缝）——
+/// 绝不真拉 tradewind CLI、不触网；超时与 gracePeriod 均注入毫秒级。
+@Suite final class CoreBridgeProcessTests {
+    /// 本用例产出的 fixture 路径（deinit 统一清理——code-reviewer P3-1：否则
+    /// $TMPDIR 每次全量测试无界累积；class 套件每用例一实例，deinit 即用例收尾）。
+    private var fixtures: [String] = []
+
+    deinit {
+        for path in fixtures {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+
+    /// 写可执行 fixture 脚本并返回路径（系统临时目录，用例间独立）。
+    private func makeFixture(_ body: String) throws -> String {
+        let path = NSTemporaryDirectory() + "tw-fixture-\(UUID().uuidString).sh"
+        try body.write(to: URL(fileURLWithPath: path), atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: path)
+        fixtures.append(path)
+        return path
+    }
+
+    private func makeRunner(script: String, grace: TimeInterval) throws -> CommandLineRunner {
+        CommandLineRunner(executablePath: try makeFixture("#!/bin/sh\n" + script), gracePeriod: grace)
+    }
+
+    @Test func normalEchoReturnsFullOutput() async throws {
+        // a) 正常子进程：输出完整、退出码 0（R9 契约锚——回归守护）
+        let runner = try makeRunner(script: "echo hello", grace: 0.05)
+        let output = try await runner.runWithTimeout(["x"], timeout: 2, tolerate: [])
+        #expect(output == "hello\n")
+    }
+
+    @Test func silentHangKilledAtDeadlineAndThrowsTimedOut() async throws {
+        // b) 静默挂起子进程：deadline 杀伤 + timedOut、耗时有界（F12 根因①：旧实现
+        // 卡死在 availableData 阻塞读内，deadline 失效=壳挂死）。exec：信号直接落
+        // sleep 本体，不留孤儿（code-reviewer P3-2 同法）
+        let runner = try makeRunner(script: "exec sleep 300", grace: 0.05)
+        let started = Date()
+        await #expect(throws: CoreBridgeError.timedOut(command: "x")) {
+            try await runner.runWithTimeout(["x"], timeout: 0.3, tolerate: [])
+        }
+        let elapsed = Date().timeIntervalSince(started)
+        #expect(elapsed >= 0.3)
+        #expect(elapsed < 5) // 旧实现此用例挂死，需外部 timeout 杀 swift-test 才收场
+    }
+
+    @Test func termIgnoringProcessEscalatedToSigkill() async throws {
+        // c) 忽略 SIGTERM 的子进程：宽限到期 SIGKILL 升级生效（F12 根因②：旧实现
+        // terminate() 后无界 waitUntilExit=壳永久挂起）。elapsed 下界=超时+宽限窗。
+        // trap 的 SIG_IGN 跨 execve 保留 + exec：SIGKILL 直接落在 sleep 本体上，
+        // 不孤儿化 sh 的子进程（code-reviewer P3-2：孤儿继承管道写端会让读队列滞留）
+        let runner = try makeRunner(script: "trap '' TERM\nexec sleep 300", grace: 0.05)
+        let started = Date()
+        await #expect(throws: CoreBridgeError.timedOut(command: "x")) {
+            try await runner.runWithTimeout(["x"], timeout: 0.3, tolerate: [])
+        }
+        let elapsed = Date().timeIntervalSince(started)
+        #expect(elapsed >= 0.35)
+        #expect(elapsed < 5)
+    }
+
+    @Test func stderrOnlyProcessDoesNotBlockStdoutReader() async throws {
+        // d) 大量 stderr + 迟到 stdout：两管道并行排空——stderr 无人消费时子进程写满
+        // 64KB 管道即阻塞，永远写不出 DONE（旧实现顺序阻塞读=挂死）。
+        // WHY 不直断 errText：stderr 显式丢弃防路径泄露（F13）；「子进程不被 stderr
+        // 管道卡死」即读侧已消费 stderr 的可观侧面。
+        let runner = try makeRunner(script: "dd if=/dev/zero bs=1024 count=512 1>&2\necho DONE", grace: 0.05)
+        let output = try await runner.runWithTimeout(["x"], timeout: 3, tolerate: [])
+        #expect(output == "DONE\n")
+    }
+
+    @Test func oversizedStdoutTruncatedAtOneMB() async throws {
+        // e) 大输出截断面：>1MB 只累计 1MB，且子进程正常收场不误判超时
+        // （读到 EOF 丢弃超额——封顶即 break 会让子进程被写满的管道卡死）
+        let runner = try makeRunner(script: "dd if=/dev/zero bs=1024 count=2048", grace: 0.05)
+        let output = try await runner.runWithTimeout(["x"], timeout: 2, tolerate: [])
+        let bytes = Data(output.utf8).count
+        #expect(bytes >= 1 << 20)
+        #expect(bytes <= (1 << 20) + (80 << 10)) // 封顶 + 至多一个 64KB 分块过冲
+    }
+}
+
 @Suite struct GatewayClientTests {
     @Test func parsesPanelURLIntoBaseAndToken() throws {
         let client = try #require(GatewayClient(panelURL: "http://127.0.0.1:39097/ui/abc123def/"))
