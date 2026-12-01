@@ -2,10 +2,12 @@ import Foundation
 import Testing
 @testable import TradewindKit
 
-/// Sparkle 集成装配面（batch5 §3.2/§5）：Info.plist 两键锁点 + UpdateService 装配 +
+/// Sparkle 集成装配面（batch5 §3.2/§5）：Info.plist 键锁点 + UpdateService 装配 +
 /// AboutPane 按钮接线 + 删除集零死代码审计。
-/// WHY 锁点在生成脚本而非运行时 Info.plist：单测环境无 app bundle，键由 build.sh
-/// heredoc 注入——锁生成面即锁产物面。Sparkle 网络/UI 行为不进单测（F11）。
+/// WHY 锁产物而非 build.sh 文本（批⑪ E6/T21）：plist 生成已产物化到 gen-info-plist.sh
+/// （build.sh 与本测试共用同一产物面），测试真跑该脚本到临时文件再 plutil 校验——
+/// heredoc 写坏不再漏网；build.sh 文本断言只留「引用了 gen-info-plist.sh」一处，
+/// 防回退内联。Sparkle 网络/UI 行为不进单测（F11）。
 @Suite struct SparkleIntegrationTests {
     /// 仓库根（测试文件位于 <root>/apps/menubar/Tests/TradewindShellTests/）
     private static let repoRoot = URL(fileURLWithPath: #filePath)
@@ -15,25 +17,74 @@ import Testing
         .deletingLastPathComponent() // apps
         .deletingLastPathComponent() // repo root
 
-    // MARK: Info.plist 两键锁点（batch5 §3.1 build.sh 注入面）
+    // MARK: Info.plist 键锁点（批⑪ E6/T21 产物校验面；batch5 §3.1 注入面语义不变）
 
     @Test func buildScriptInjectsSparkleInfoPlistKeys() throws {
-        let buildSh = try String(contentsOf: Self.repoRoot
-            .appendingPathComponent("apps/menubar/build.sh"), encoding: .utf8)
+        let menubar = Self.repoRoot.appendingPathComponent("apps/menubar")
+        // 防回退内联：build.sh 必须经 gen-info-plist.sh 生成 plist（回退成内联 heredoc
+        // = F18 的「测试锁文本、产物盲区」复活）
+        let buildSh = try String(contentsOf: menubar.appendingPathComponent("build.sh"),
+                                 encoding: .utf8)
+        #expect(buildSh.contains("gen-info-plist.sh"))
+
+        // 产物校验：真跑 gen-info-plist.sh 到临时文件（进程外，与 build.sh 同一入口）
+        // → plutil -lint → 逐键 plutil -extract raw 断言值。
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("tw-gen-info-plist-\(UUID().uuidString)")
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+        let plist = work.appendingPathComponent("Info.plist")
+        let testPubKey = "TEST-EDDSA-PUBKEY-base64=="
+        let gen = try Self.runCommand(menubar.appendingPathComponent("gen-info-plist.sh"),
+                                      ["--out", plist.path,
+                                       "--version", "v9.9.9-test",
+                                       "--build", "42",
+                                       "--pub-key", testPubKey])
+        #expect(gen.status == 0, "gen-info-plist.sh failed: \(gen.stderr)\(gen.stdout)")
+        let lint = try Self.runCommand(URL(fileURLWithPath: "/usr/bin/plutil"),
+                                       ["-lint", plist.path])
+        #expect(lint.status == 0, "plutil -lint rejected generated plist: \(lint.stderr)\(lint.stdout)")
+
         // SUFeedURL：F7 稳定 feed URL（latest/download，公开仓匿名可达）
-        #expect(buildSh.contains("<key>SUFeedURL</key>"))
-        #expect(buildSh.contains(
-            "https://github.com/chaojimaimi/tradewind/releases/latest/download/appcast.xml"))
-        // SUPublicEDKey：从 sparkle-eddsa-pub.txt 注入（缺失→警告跳过，构建不失败）
-        #expect(buildSh.contains("<key>SUPublicEDKey</key>"))
-        #expect(buildSh.contains("sparkle-eddsa-pub.txt"))
+        #expect(try Self.extractRaw("SUFeedURL", from: plist) ==
+            "https://github.com/chaojimaimi/tradewind/releases/latest/download/appcast.xml")
         // 自动检查两键（批⑨ P1-3）：Sparkle 2 的 Info.plist 键钉进产物——自动检查默认开、
-        // 间隔 86400s=每日，与关于页「自动检查已启用（每日）」文案一致（updater 随进程
-        // 常驻后该文案不再失实）；用户 defaults 显式设置优先（Sparkle 语义，R10 不覆盖用户意图）。
-        // WHY 相邻行断言（code-reviewer P3-1）：裸 `<true/>` 在 LSUIElement 等处早已存在，
-        // 单独断言恒真——必须把键与值钉在一起才能抓到「键在值误写」。
-        #expect(buildSh.contains("<key>SUEnableAutomaticChecks</key>\n\t<true/>"))
-        #expect(buildSh.contains("<key>SUScheduledCheckInterval</key>\n\t<integer>86400</integer>"))
+        // 间隔 86400s=每日，与关于页「自动检查已启用（每日）」文案一致；plutil raw 对
+        // 布尔输出 true（非 1）。
+        #expect(try Self.extractRaw("SUEnableAutomaticChecks", from: plist) == "true")
+        #expect(try Self.extractRaw("SUScheduledCheckInterval", from: plist) == "86400")
+        // SUPublicEDKey：传 --pub-key 时必须原样落盘（Sparkle EdDSA 验签的根）
+        #expect(try Self.extractRaw("SUPublicEDKey", from: plist) == testPubKey)
+    }
+
+    /// 跑一条命令行工具并返回 (退出码, stdout, stderr)。只触 /usr/bin/plutil 与仓内
+    /// gen-info-plist.sh——零网络、零真实系统状态。
+    private static func runCommand(_ executable: URL, _ arguments: [String]) throws
+        -> (status: Int32, stdout: String, stderr: String) {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+        try process.run()
+        process.waitUntilExit()
+        // 输出量级为几字节（plist 键值），先等退出再读不会撑爆 pipe 缓冲
+        let out = String(decoding: outPipe.fileHandleForReading.readDataToEndOfFile(),
+                         as: UTF8.self)
+        let err = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(),
+                         as: UTF8.self)
+        return (process.terminationStatus, out, err)
+    }
+
+    /// plutil -extract <key> raw：plist 顶层键的标量值（去尾部换行）
+    private static func extractRaw(_ key: String, from plist: URL) throws -> String {
+        let result = try runCommand(URL(fileURLWithPath: "/usr/bin/plutil"),
+                                    ["-extract", key, "raw", plist.path])
+        try #require(result.status == 0, "plutil -extract \(key) failed: \(result.stderr)")
+        return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     // MARK: UpdateService 装配（startsUpdater=false：不触网、不启动自动检查，F11）

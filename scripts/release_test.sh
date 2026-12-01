@@ -11,7 +11,9 @@
 # 真 jq 求值）沙盒 --upload --no-deploy 全链——正式版缺 Sparkle 资产链构建前拦截（零 gh
 # 调用、零构建产物）/ --pre 放行 / create 草稿→逐资产核验→发布→终态复核 / 残留草稿
 # 删除重建（绝不 release upload）/ GH_FAKE_DROP 模拟上传丢件 → 缺资产不发布 / 已发布
-# 补传 + Latest 终态复核。jq 缺失 → 整段 gh 测试 SKIP（伪 gh 的 --jq 依赖真 jq）。
+# 补传 + Latest 终态复核。jq 缺失 → 整段 gh 测试 SKIP（伪 gh 的 --jq 依赖真 jq）；
+# 批⑪ E6 起 GATE_STRICT=1 可把该 SKIP 升级为 fail（防 m3f5 两次事故的防线被环境缺
+# 依赖静默拆掉），默认 0 维持 SKIP + 末行明示「1 section skipped」（不再裸 ALL PASS）。
 # 真私钥/真网络/真 deploy/真 gh 零接触：密钥全用临时占位（内容不被读取），HOME 指向
 # mktemp 临时目录，--no-deploy 收尾。
 # 用法：bash scripts/release_test.sh
@@ -24,6 +26,9 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 fail() { echo "FAIL: $1" >&2; exit 1; }
 pass() { echo "PASS: $1"; }
+# 批⑪ E6：GATE_STRICT=1 时缺 jq 不再 SKIP 而是 fail（默认 0=SKIP 并在末行计数明示）
+GATE_STRICT="${GATE_STRICT:-0}"
+SKIPPED=0
 
 # —— Sparkle 链沙盒（4b/5/6/7 共用）：以 stub 复刻 repo 形态，令 release.sh 真跑
 # Sparkle 链段本身（zip→推导比对→签名→--verify→appcast）与 DMG 资产段（batch7：
@@ -682,7 +687,15 @@ EOF
   pass "T19: published re-upload completes assets; stale Latest fails with edit hint; correct Latest passes"
 
 else
+  if [ "$GATE_STRICT" = "1" ]; then
+    fail "GATE_STRICT=1: jq missing — T14-T19 gh 上传链（m3f5 两次事故的防线）不得静默跳过，请安装 jq 后重跑"
+  fi
+  SKIPPED=1
   echo "SKIP: T14-T19 gh 上传链测试 (jq missing)"
 fi
 
-echo "ALL PASS (release.sh tests)"
+if [ "$SKIPPED" -eq 1 ]; then
+  echo "ALL PASS (release.sh tests; 1 section skipped)"
+else
+  echo "ALL PASS (release.sh tests)"
+fi

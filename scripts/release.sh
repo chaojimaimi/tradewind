@@ -500,7 +500,17 @@ EOF
     fi
     sleep 1
   done
-  # app 重启（build.sh 已 pkill 旧实例；bundle 已重建并签名）
+  # app 重启（批⑪ E1：build.sh 默认不再杀进程——部署段自己按本次 dist bundle 的可执行
+  # 路径收旧壳，再 open 新产物。TERM → 等 3s → 仍活则 KILL；pgrep -f 只匹配本 bundle
+  # 路径，绝不扩大到按进程名全杀。ERE 局限与取舍登记见 apps/menubar/build.sh 同款注释）
+  APP_BIN="$REPO_ROOT/apps/menubar/dist/Tradewind.app/Contents/MacOS/Tradewind"
+  for pid in $(pgrep -f -- "^$APP_BIN" || true); do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  sleep 3
+  for pid in $(pgrep -f -- "^$APP_BIN" || true); do
+    kill -KILL "$pid" 2>/dev/null || true
+  done
   open "$REPO_ROOT/apps/menubar/dist/Tradewind.app"
   echo "==> release $VERSION done (tarball+sidecar+dmg+dmg.sha256 in dist/)"
 }
