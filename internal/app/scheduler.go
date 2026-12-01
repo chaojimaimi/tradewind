@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chaojimaimi/tradewind/internal/paths"
 	"github.com/chaojimaimi/tradewind/internal/store"
@@ -92,10 +93,14 @@ func autoUpdateRound(ctx context.Context, home paths.Home) error {
 		didChange, err := autoUpdateItem(ctx, home, settings, item)
 		if err != nil {
 			fmt.Printf("scheduler: update %s (%s): %v\n", item.UID, item.Name, err)
-			// 批⑩ P2-11（F10）：调度失败此前零 UI 面——精简脱敏原因落 LastError
-			// （fetch/Validate/预检任一，含批⑨预检拒绝分支），经 subs list --json 带出
-			item.LastError = sanitizeUpdateError(err, home, item.URL)
-			item.LastErrorAt = time.Now().Unix()
+			// 关停取消（context canceled）非订阅故障，不写 LastError（code-reviewer
+			// P3-4：否则下一次成功轮前 UI 显示一次假性失败）
+			if ctx.Err() == nil {
+				// 批⑩ P2-11（F10）：调度失败此前零 UI 面——精简脱敏原因落 LastError
+				// （fetch/Validate/预检任一，含批⑨预检拒绝分支），经 subs list --json 带出
+				item.LastError = sanitizeUpdateError(err, home, item.URL)
+				item.LastErrorAt = time.Now().Unix()
+			}
 			continue
 		}
 		// 成功轮清除（可再生数据；上次失败后恢复即净面）
@@ -179,6 +184,11 @@ func sanitizeUpdateError(err error, home paths.Home, rawURL string) string {
 	}
 	if len(s) > maxLastErrorMessageBytes {
 		s = s[:maxLastErrorMessageBytes]
+		// rune 边界收口（code-reviewer P3-1）：字节截断可能切出半个多字节字符——
+		// yaml 会退化为 base64 块、json 出 U+FFFD（均无数据损坏，纯观感收口）
+		for len(s) > 0 && !utf8.ValidString(s) {
+			s = s[:len(s)-1]
+		}
 	}
 	return s
 }

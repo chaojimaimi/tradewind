@@ -321,7 +321,8 @@ func TestSignalShutdownConvergesSchedulerBeforePersistence(t *testing.T) {
 	converge := startBackgroundLoops(context.Background(), home)
 
 	// 等调度轮持锁在途（TryAcquire busy = autoUpdateRound 持锁）且 fetch 已抵达慢端点
-	deadline := time.Now().Add(3 * time.Second)
+	// （10s=失败上界，绿路径毫秒级完成——code-reviewer P3-3 加固）
+	deadline := time.Now().Add(10 * time.Second)
 	for {
 		l, err := TryAcquireMutationLock(home)
 		if err != nil {
@@ -335,7 +336,7 @@ func TestSignalShutdownConvergesSchedulerBeforePersistence(t *testing.T) {
 	}
 	select {
 	case <-entered:
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("fetch never reached the slow endpoint")
 	}
 

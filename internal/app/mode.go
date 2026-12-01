@@ -41,6 +41,13 @@ func switchMode(ctx context.Context, home paths.Home, settings store.Settings, m
 		return err
 	}
 	defer lock.Release()
+	// 锁内重读（code-reviewer P2-1）：入参快照加载于锁外——并发 `tun on` 持锁完成
+	// TunEnabled 收敛后，陈旧快照会把旧值写回（丢更新对在 settings 面的同款残留）。
+	// applySettingsMutationWith 的锁内重读同款纪律。
+	settings, err = store.LoadSettings(home)
+	if err != nil {
+		return err
+	}
 	settings.Mode = mode
 	if err := store.SaveSettings(home, settings); err != nil {
 		return err
