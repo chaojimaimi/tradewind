@@ -233,9 +233,10 @@ func TestTunOnRollbackOnReadyTimeout(t *testing.T) {
 	tunReadyWindow = 200 * time.Millisecond
 	t.Cleanup(func() { tunReadyWindow = old })
 
-	// 回滚四步全部成功 = 闭环返回 nil（形态回到切换前）
-	if err := tunOnWith(context.Background(), home, env); err != nil {
-		t.Fatalf("rollback closed loop should succeed: %v", err)
+	// 回滚四步全部成功 = 闭环返回 errTunRolledBack（批⑩ P2-2：回滚成功≠切换成功，
+	// CLI 退出非零；形态回到切换前）
+	if err := tunOnWith(context.Background(), home, env); !errors.Is(err, errTunRolledBack) {
+		t.Fatalf("rollback closed loop err = %v, want errTunRolledBack sentinel", err)
 	}
 	if tunSettings(t, home).TunEnabled {
 		t.Fatal("tun_enabled must be rolled back to false")
@@ -273,8 +274,8 @@ func TestTunOnRollbackWithSysproxyIntent(t *testing.T) {
 	// sysproxy → applied=false）：编排步 8 的意图恢复依赖该前置
 	simulateGracefulStop(&env, stopStarts)
 
-	if err := tunOnWith(context.Background(), home, env); err != nil {
-		t.Fatalf("rollback closed loop should succeed: %v", err)
+	if err := tunOnWith(context.Background(), home, env); !errors.Is(err, errTunRolledBack) {
+		t.Fatalf("rollback closed loop err = %v, want errTunRolledBack sentinel (批⑩ P2-2)", err)
 	}
 	if tunSettings(t, home).TunEnabled {
 		t.Fatal("tun_enabled must roll back to false")
@@ -344,8 +345,8 @@ func TestTunOnKillTimeoutThenDyingExits(t *testing.T) {
 		_ = os.Remove(home.PIDFile()) // 模拟旧 start 优雅退出尾步（pidfile 删除）
 	}()
 
-	if err := tunOnWith(context.Background(), home, env); err != nil {
-		t.Fatalf("dying-exit rollback should close loop: %v", err)
+	if err := tunOnWith(context.Background(), home, env); !errors.Is(err, errTunRolledBack) {
+		t.Fatalf("dying-exit rollback err = %v, want errTunRolledBack sentinel (批⑩ P2-2)", err)
 	}
 	if tunSettings(t, home).TunEnabled {
 		t.Fatal("tun_enabled must roll back to false")

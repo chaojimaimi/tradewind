@@ -137,8 +137,8 @@ func TestTunOnStillRollsBackWhenServiceUnreachable(t *testing.T) {
 		return nil, errors.New("service: dial: connection refused")
 	}
 
-	if err := tunOnWith(context.Background(), home, env); err != nil {
-		t.Fatalf("rollback closed loop should return nil: %v", err)
+	if err := tunOnWith(context.Background(), home, env); !errors.Is(err, errTunRolledBack) {
+		t.Fatalf("rollback closed loop err = %v, want errTunRolledBack sentinel (批⑩ P2-2)", err)
 	}
 	if tunSettings(t, home).TunEnabled {
 		t.Fatal("tun on must not end with TUN enabled when the service is unreachable")

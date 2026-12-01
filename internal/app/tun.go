@@ -224,27 +224,27 @@ func tunConverge(ctx context.Context, home paths.Home, env tunEnv, settings stor
 			_ = saveTunEnabled(home, settings, preTun)
 			return errors.New("app: 旧 start 进程未在超时+垂死窗口内退出，settings 已回写；请手动执行 `tradewind start` 收敛")
 		}
-		return tunRollback(ctx, home, env, settings, preApplied, preTun, false)
+		return tunRollback(ctx, home, env, settings, preApplied, preTun, false, "stop old start")
 	}
 	stopRootCore := tunStopCoreForward
 	if !on {
 		stopRootCore = tunStopCoreBestEffort
 	}
 	if err := stopRootCore(env); err != nil {
-		return tunRollback(ctx, home, env, settings, preApplied, preTun, false)
+		return tunRollback(ctx, home, env, settings, preApplied, preTun, false, "service stop")
 	}
 	if err := env.spawnStart(); err != nil {
-		return tunRollback(ctx, home, env, settings, preApplied, preTun, false)
+		return tunRollback(ctx, home, env, settings, preApplied, preTun, false, "spawn start")
 	}
 	pid, readyErr := tunWaitReady(ctx, home, env, on)
 	if readyErr != nil {
-		return tunRollback(ctx, home, env, settings, preApplied, preTun, true)
+		return tunRollback(ctx, home, env, settings, preApplied, preTun, true, "readiness")
 	}
 	if err := tunRestoreSysProxy(home, env, settings, preApplied); err != nil {
 		// 第 5 处调用点（batch6 review 复评残留）：restore 失败路径同用 preTun——
 		// fall-through × restore 失败交集下，"!on" 会让 tun on 把用户已开的 TUN
 		// 静默翻关重拉用户态、tun off 重造"settings 说开、零进程"漂移态。
-		return tunRollback(ctx, home, env, settings, preApplied, preTun, true)
+		return tunRollback(ctx, home, env, settings, preApplied, preTun, true, "sysproxy restore")
 	}
 	tunSuccessPrint(on, pid)
 	return nil
@@ -271,11 +271,18 @@ func tunWaitReady(ctx context.Context, home paths.Home, env tunEnv, on bool) (in
 	return 0, errors.New("app: TUN core not ready within 45s")
 }
 
+// errTunRolledBack 成功回滚哨兵（批⑩ P2-2）：回滚成功 ≠ 切换成功——目标态未达成，
+// CLI 必须退出非零（壳端 CoreBridge 显式丢弃 stderr，非零退出呈现为通用失败 toast，
+// 不再假成功）。errors.Is(err, errTunRolledBack) 判定。
+var errTunRolledBack = errors.New("tun: rolled back")
+
 // tunRollback 回滚四步（评审 P1-1 + 二轮 P1 闭环版）：① settings 回写切换前值；
 // ② 清理已产出物（步 6 spawn 的 start 存活 → stop 语义终止；服务 stop 收敛 root
 // core——不可达=no-op 继续，三轮 P3）；③ 确认清理后按切换前形态重拉 + sysproxy
 // 意图恢复；④ 任一步失败 → 手工指引（不静默）。
-func tunRollback(ctx context.Context, home paths.Home, env tunEnv, settings store.Settings, preApplied, preTun, spawned bool) error {
+// step 是触发回滚的正向失败阶段（文案原因词）。成功回滚返回 errTunRolledBack 包装
+// （批⑩ P2-2：绝不 return nil 假成功）。
+func tunRollback(ctx context.Context, home paths.Home, env tunEnv, settings store.Settings, preApplied, preTun, spawned bool, step string) error {
 	fmt.Println("tun: rolling back to previous state...")
 	var errs []error
 	if err := saveTunEnabled(home, settings, preTun); err != nil {
@@ -304,7 +311,8 @@ func tunRollback(ctx context.Context, home paths.Home, env tunEnv, settings stor
 		return tunRollbackGuidance("sysproxy restore", err)
 	}
 	fmt.Printf("tun: rolled back (tun_enabled=%t)\n", preTun)
-	return nil
+	// 批⑩ P2-2：回滚成功也绝不算切换成功——哨兵包装带回滚方向（preTun）与原因阶段
+	return fmt.Errorf("app: tun 切换未完成，已回滚到切换前状态（tun_enabled=%t）（%s 阶段失败）: %w", preTun, step, errTunRolledBack)
 }
 
 // tunWaitRollbackReady 回滚重拉后的就绪判定：按切换前形态分流（preTun=true 即
