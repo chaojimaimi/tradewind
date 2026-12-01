@@ -1,9 +1,11 @@
 #!/bin/bash
 # Tradewind 发版脚本（批③ B3-2，batch3-plan §4.2；batch5 §3.3 Sparkle 资产链；
-# batch7-plan §4.1 DMG 资产）：
+# batch7-plan §4.1 DMG 资产；批⑨ P1-5 资产不齐不发布）：
 # 构建 → 打包（m3b5 形态）→ sha256 sidecar → Sparkle 资产链（zip + EdDSA 签名 +
 # appcast 单条目快照；工具/密钥缺失 → 警告跳过）→ DMG 一体化安装包（不依赖
-# Sparkle 工具，恒产出；签名身份缺失 → 警告跳过签名）→（--upload）GitHub Release →
+# Sparkle 工具，恒产出；签名身份缺失 → 警告跳过签名）→（--upload）GitHub Release
+# （批⑨ P1-5：恒建草稿、逐资产核验齐全才发布并终态复核；正式版缺 Sparkle 资产链
+# 在构建前即拒——两事故：Latest 缺 appcast=Sparkle feed 404、草稿残留只传不发假成功）→
 # （默认）本机守护换装 + app 重启。
 #
 # 用法：
@@ -63,6 +65,91 @@ generate_appcast() {
 EOF
 }
 
+# ---- 批⑨ P1-5（资产不齐不发布）：Sparkle 在位性判定 + 远端 release 探测/复核 ----------
+
+# sparkle_preflight_error：前置拦截与 DRY_RUN 镜像共用的拒绝文案（保持两处一字不差）
+sparkle_preflight_error() {
+  echo "error: 正式版 --upload 必须带 Sparkle 资产（SUFeedURL 指向 releases/latest/download/appcast.xml，缺=全体 Sparkle 用户 feed 404）：请设 SPARKLE_BIN（如 ~/tools/sparkle-2.9.1/bin）并确认 EdDSA 私钥在位；预发布可用 --pre 跳过" >&2
+}
+
+# sparkle_ready：Sparkle 资产链三前提（SPARKLE_BIN 非空 / sign_update 可执行 / EdDSA
+# 私钥在位）——与下方 3.5 段的三态判断同源同语义，DRY_RUN/前置拦截/权威复核共用，
+# 避免多处手写判断漂移。
+sparkle_ready() {
+  [ -n "${SPARKLE_BIN:-}" ] && [ -x "${SPARKLE_BIN:-}/sign_update" ] \
+    && [ -f "${EDDSA_PRIV:-$HOME/.sparkle/tradewind.ed25519.priv}" ]
+}
+
+# sparkle_required：仅「正式版 --upload」强制 Sparkle 资产链——正式版占 Latest 而
+# SUFeedURL 恒指 releases/latest/download/appcast.xml（缺 appcast=全体 Sparkle 用户
+# feed 404，m3f5 事故）；--pre 不占 Latest，放行。读写全局 UPLOAD/PRE（与脚本既有
+# 全局风格一致）。
+sparkle_required() {
+  [ "$UPLOAD" -eq 1 ] && [ "$PRE" -eq 0 ]
+}
+
+# remote_release_probe：单次探测，打印 "<id> draft|published"，远端无则空串。
+# WHY 列表端点：草稿对具 push 权限者可见，/releases/tags/<tag>（gh release view 的
+# 路径）看不到草稿；per_page=100——仓库 release 数远低于此（超过时 create 会因
+# tag 已占而失败，不会假成功，R11）。
+remote_release_probe() {
+  gh api "repos/$REPO_SLUG/releases?per_page=100" \
+    --jq '[.[] | select(.tag_name == "'"$VERSION"'")] | first | if . == null then "" else "\(.id) \(if .draft then "draft" else "published" end)" end'
+}
+
+# remote_release_id：重新解析 id（create/DELETE 之后用）；空=远端无
+remote_release_id() {
+  gh api "repos/$REPO_SLUG/releases?per_page=100" \
+    --jq '[.[] | select(.tag_name == "'"$VERSION"'")] | first | .id // empty'
+}
+
+# verify_remote_assets：$1=id；逐个资产名在远端列齐才算齐——「上传命令成功」不等于
+# 「资产都到了」（gh 逐资产上传可中途失败），缺一件就不发布。
+# 注意：本函数经 `|| exit 1` 调用，函数体内 set -e 不生效，每条 gh api 显式 || return 1。
+verify_remote_assets() { # $1=id
+  local id="$1" remote name
+  remote="$(gh api "repos/$REPO_SLUG/releases/$id" --jq '.assets[].name')" || return 1
+  for name in "${ASSET_NAMES[@]}"; do
+    grep -qx -- "$name" <<<"$remote" || {
+      echo "error: release $VERSION is missing asset $name after upload — not published" >&2
+      return 1
+    }
+  done
+}
+
+# publish_release：$1=id；草稿→发布（非 --pre 显式标 Latest——否则 GitHub 取「最新
+# 创建」语义，补发旧版本时 Latest 会指错）
+publish_release() { # $1=id
+  local id="$1"
+  echo "==> publish release $VERSION (id $id)"
+  if [ "$PRE" -eq 1 ]; then
+    gh api -X PATCH "repos/$REPO_SLUG/releases/$id" -F draft=false || return 1
+  else
+    gh api -X PATCH "repos/$REPO_SLUG/releases/$id" -F draft=false -f make_latest=true || return 1
+  fi
+}
+
+# verify_published：$1=id；.draft 必须 false；正式版还须 GitHub Latest==VERSION，
+# 否则显式报错并给出修复命令（m3f5 补齐场景，R15）——绝不假成功。
+verify_published() { # $1=id
+  local id="$1" draft latest
+  draft="$(gh api "repos/$REPO_SLUG/releases/$id" --jq .draft)" || return 1
+  [ "$draft" = "false" ] || {
+    echo "error: release $VERSION is still a draft after publish" >&2
+    return 1
+  }
+  # 预发布不参与 Latest，到此即可（if 形态而非 `&& return 0`：后者在裸调用的 set -e
+  # 上下文里 PRE=0 会静默中止脚本——防御式写法，code-reviewer P3-3）
+  if [ "$PRE" -eq 1 ]; then
+    return 0
+  fi
+  latest="$(gh api "repos/$REPO_SLUG/releases/latest" --jq .tag_name)" || return 1
+  [ "$latest" = "$VERSION" ] || {
+    echo "error: GitHub Latest is $latest, expected $VERSION — run: gh release edit $VERSION --latest" >&2
+    return 1
+  }
+}
+
 main() {
   [ $# -ge 1 ] || usage
   VERSION="$1"
@@ -89,7 +176,7 @@ main() {
   # batch7-plan §4.1）/ Sparkle 工具在位时追加 zip+appcast / --upload 显式语义保持）
   if [ "${DRY_RUN:-0}" = "1" ]; then
     local assets="tradewind-$VERSION-darwin-arm64.tar.gz tradewind-$VERSION-darwin-arm64.tar.gz.sha256 tradewind-$VERSION-darwin-arm64.dmg tradewind-$VERSION-darwin-arm64.dmg.sha256"
-    if [ -n "${SPARKLE_BIN:-}" ] && [ -x "$SPARKLE_BIN/sign_update" ] && [ -f "${EDDSA_PRIV:-$HOME/.sparkle/tradewind.ed25519.priv}" ]; then
+    if sparkle_ready; then
       assets="$assets Tradewind.app.zip appcast.xml"
     else
       assets="$assets (Sparkle 资产链跳过：SPARKLE_BIN/EdDSA 密钥缺失)"
@@ -99,7 +186,30 @@ main() {
     echo "  upload: $([ "$UPLOAD" -eq 1 ] && echo yes || echo no)（须显式 --upload）"
     echo "  deploy: $([ "$NO_DEPLOY" -eq 1 ] && echo no || echo yes)"
     echo "  assets: $assets"
+    # sparkle 在位性一行（批⑨ P1-5）：放行原因按真实条件命名（code-reviewer P3-1）——
+    # 「无 --upload 不发布」与「--pre 不占 Latest」是两回事，不能都写成 --pre 放行
+    if sparkle_ready; then
+      echo "  sparkle: ready"
+    elif [ "$UPLOAD" -eq 0 ]; then
+      echo "  sparkle: missing（无 --upload，不发布）"
+    elif [ "$PRE" -eq 1 ]; then
+      echo "  sparkle: missing（--pre 放行：预发布不占 Latest）"
+    else
+      echo "  sparkle: missing（正式版 --upload 将在此中止）"
+    fi
+    # 同规则镜像（干跑=真预检）：打印完整计划后，以与真实运行相同的中止收场
+    if sparkle_required && ! sparkle_ready; then
+      sparkle_preflight_error
+      exit 1
+    fi
     exit 0
+  fi
+
+  # 前置拦截（批⑨ P1-5，构建之前）：正式版 --upload 缺 Sparkle 资产链三前提 → 拒绝。
+  # m3f5 即此事故：后台跑发版没带 SPARKLE_BIN，正式版照发但 Latest 缺 zip/appcast。
+  if sparkle_required && ! sparkle_ready; then
+    sparkle_preflight_error
+    exit 1
   fi
 
   # --- 1. 构建（CLI + app；版本注入单一来源，build.sh 同款 VERSION 语义） ----------
@@ -240,7 +350,8 @@ EOF
 
   # --- 3.6 DMG 一体化安装包（batch7-plan §2.1/§4.1）：tarball staging 同源四件 + NOTICE +
   # /Applications 符号链接 → UDZO 只读卷（壳端安装器模式判据前提：bundlePath 恒 /Volumes/）。
-  # DMG 不依赖 SPARKLE_BIN——无 Sparkle 工具也照产；上传走既有 gh release upload 路径。
+  # DMG 不依赖 SPARKLE_BIN——无 Sparkle 工具也照产；上传并入统一资产清单，随 §4 流程
+  # （草稿→资产核验→发布），仅已发布补传分支走 gh release upload。
   DMG="$REPO_ROOT/dist/tradewind-$VERSION-darwin-arm64.dmg"
   DMG_NAME="$(basename "$DMG")"
   DMG_STAGE="$REPO_ROOT/dist/dmg-stage-$VERSION"
@@ -293,8 +404,19 @@ EOF
   echo "==> dmg sidecar $DMG_SIDECAR"
   DMG_ASSETS=("$DMG" "$DMG_SIDECAR")
 
-  # --- 4. --upload：查重（已存在只补资产 --clobber）→ create（默认正式版） ----------
+  # --- 4. --upload：探测远端状态 → 建草稿/删残留草稿重建/已发布补传 → 资产完整性复核
+  # → 发布 → 终态复核（批⑨ P1-5：资产不齐不发布）。两起真实事故的教训：①正式版 Latest
+  # 缺 zip/appcast（m3f5）——SUFeedURL 恒指 releases/latest/download/appcast.xml，缺
+  # appcast=全体 Sparkle 用户 feed 404；②gh 中途失败留草稿，旧逻辑「已存在只补传不发」
+  # 重跑即假成功。远端状态一律走 gh api 列表端点（草稿对具 push 权限者可见；不依赖
+  # gh release view/upload 对草稿的 tag 解析）。
   if [ "$UPLOAD" -eq 1 ]; then
+    # 权威复核（任何 gh 调用之前）：前置拦截看的是「工具在位」，这里看的是「资产真产出」
+    # ——3.5 段任何环节之后清单为空都不许进 gh。
+    if sparkle_required && [ "${#SPARKLE_ASSETS[@]}" -eq 0 ]; then
+      echo "error: 正式版 --upload 但 Sparkle 资产链未产出（见上方 warning）— 不发布" >&2
+      exit 1
+    fi
     NOTES="${VERSION}。
 
 资产：
@@ -309,24 +431,37 @@ EOF
     NOTES="$NOTES
 
 升级：\`tradewind version --check\` → \`tradewind self-update\`（CLI）；\`self-update --core\` 升级内核（失败自动回滚）。"
-    CREATE_FLAGS=(--repo chaojimaimi/tradewind --title "Tradewind $VERSION")
+    REPO_SLUG="chaojimaimi/tradewind"
+    ASSETS=("$TARBALL" "$SIDECAR" ${SPARKLE_ASSETS[@]+"${SPARKLE_ASSETS[@]}"} ${DMG_ASSETS[@]+"${DMG_ASSETS[@]}"})
+    ASSET_NAMES=()
+    for a in "${ASSETS[@]}"; do ASSET_NAMES+=("$(basename "$a")"); done
+    PUBLISH_NEEDED=0
+    PROBE_OUT="$(remote_release_probe)" || exit 1 # 探测失败以 gh 原始错误中止，不得被读成「远端无」
+    read -r REL_ID REL_STATE <<<"$PROBE_OUT"
+    CREATE_FLAGS=(--repo "$REPO_SLUG" --title "Tradewind $VERSION" --draft --verify-tag)
     if [ "$PRE" -eq 1 ]; then
       CREATE_FLAGS+=(--prerelease) # 观察期小版本；Go 两级过滤（F12）保证 --pre 不推普通 CLI 用户
     fi
-    if gh release view "$VERSION" --repo chaojimaimi/tradewind > /dev/null 2>&1; then
-      echo "==> release $VERSION exists; uploading assets (--clobber)"
-      gh release upload "$VERSION" "$TARBALL" "$SIDECAR" \
-        ${SPARKLE_ASSETS[@]+"${SPARKLE_ASSETS[@]}"} \
-        ${DMG_ASSETS[@]+"${DMG_ASSETS[@]}"} \
-        --repo chaojimaimi/tradewind --clobber
+    if [ -z "$REL_ID" ]; then
+      echo "==> gh release create $VERSION (draft → 资产核验后发布；$([ "$PRE" -eq 1 ] && echo 'prerelease（--pre）' || echo '正式版'))"
+      gh release create "$VERSION" "${ASSETS[@]}" "${CREATE_FLAGS[@]}" --notes "$NOTES"
+      PUBLISH_NEEDED=1
+    elif [ "$REL_STATE" = "draft" ]; then
+      # 草稿=上次 create 中途失败的残留（gh 先建草稿再逐资产上传，全成才发布）。不按
+      # tag 补传：gh 对草稿按 tag 解析的行为未经验证，删除重建只走已证路径（评审 P2）。
+      echo "==> deleting stale draft release for $VERSION (id $REL_ID) before recreating"
+      gh api -X DELETE "repos/$REPO_SLUG/releases/$REL_ID"
+      gh release create "$VERSION" "${ASSETS[@]}" "${CREATE_FLAGS[@]}" --notes "$NOTES"
+      PUBLISH_NEEDED=1
     else
-      echo "==> gh release create $VERSION ($([ "$PRE" -eq 1 ] && echo 'prerelease（--pre）' || echo '正式版，无 Pre-release 标签'))"
-      gh release create "$VERSION" "$TARBALL" "$SIDECAR" \
-        ${SPARKLE_ASSETS[@]+"${SPARKLE_ASSETS[@]}"} \
-        ${DMG_ASSETS[@]+"${DMG_ASSETS[@]}"} \
-        "${CREATE_FLAGS[@]}" \
-        --notes "$NOTES"
+      echo "==> release $VERSION already published; uploading assets (--clobber)"
+      gh release upload "$VERSION" "${ASSETS[@]}" --repo "$REPO_SLUG" --clobber
     fi
+    REL_ID="$(remote_release_id)" || exit 1
+    [ -n "$REL_ID" ] || { echo "error: cannot resolve release id for $VERSION after upload — not published" >&2; exit 1; }
+    verify_remote_assets "$REL_ID" || exit 1
+    if [ "$PUBLISH_NEEDED" -eq 1 ]; then publish_release "$REL_ID" || exit 1; fi
+    verify_published "$REL_ID" || exit 1
   fi
 
   # --- 5. 本机换装（--no-deploy 跳过；两坑铁律：rm+cp 新 inode、kickstart 无 -k）----
