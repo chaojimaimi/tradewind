@@ -267,7 +267,7 @@ func startCmdlineOrphan(t *testing.T, home paths.Home) int {
 }
 
 // TestDegradeRestartTunBranch degrade 分流（§2.4）：root 内核不能用户态 SIGTERM →
-// 服务 stop + 服务 start（generation+1）→ /version 就绪。
+// 服务 stop + 服务 start（同代际，批⑫ B1）→ /version 就绪 → PID 回写。
 func TestDegradeRestartTunBranch(t *testing.T) {
 	home := paths.Home(stubSocketDir(t))
 	seedRuntimeInputs(t, home)
@@ -275,7 +275,7 @@ func TestDegradeRestartTunBranch(t *testing.T) {
 	stubTunSeams(t, svc)
 	listenVersionStubAt(t, tunBrokerSockPath) // 降级重启后的 /version 轮询拨代理入口
 	st := store.DefaultState()
-	st.Core = store.CoreState{Desired: store.DesiredRunning, PID: 4343, Generation: 5, Tun: true}
+	st.Core = store.CoreState{Desired: store.DesiredRunning, PID: 1111, Generation: 5, Tun: true}
 	if err := store.SaveState(home, st); err != nil {
 		t.Fatal(err)
 	}
@@ -287,11 +287,49 @@ func TestDegradeRestartTunBranch(t *testing.T) {
 	if svc.stopCount() != 1 {
 		t.Fatalf("stops = %d, want 1", svc.stopCount())
 	}
-	if len(svc.starts) != 1 || svc.starts[0] != 6 {
-		t.Fatalf("start gens = %v, want [6] (generation+1)", svc.starts)
+	if len(svc.starts) != 1 || svc.starts[0] != 5 {
+		t.Fatalf("start gens = %v, want [5] (same generation as state, batch12 B1)", svc.starts)
+	}
+	after, err := store.LoadState(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Core.PID != 4343 {
+		t.Fatalf("state core pid = %d, want 4343 (best-effort write-back)", after.Core.PID)
 	}
 	if !strings.Contains(progress.String(), "core restarted with new config") {
 		t.Fatalf("progress = %q", progress.String())
+	}
+}
+
+// TestDegradeRestartTunSkipsPIDWriteWhenLockHeld 调用方已持 mutation.lock（add/update
+// 等编排路径）→ TryAcquire 失败，PID 回写跳过、其余流程照常成功（批⑫ B1）。
+func TestDegradeRestartTunSkipsPIDWriteWhenLockHeld(t *testing.T) {
+	home := paths.Home(stubSocketDir(t))
+	seedRuntimeInputs(t, home)
+	svc := &fakeTunService{startOK: true, startPID: 4343}
+	stubTunSeams(t, svc)
+	listenVersionStubAt(t, tunBrokerSockPath)
+	st := store.DefaultState()
+	st.Core = store.CoreState{Desired: store.DesiredRunning, PID: 1111, Generation: 5, Tun: true}
+	if err := store.SaveState(home, st); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := AcquireMutationLock(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+
+	if err := degradeRestartW(home, "stub", &strings.Builder{}); err != nil {
+		t.Fatalf("degrade with lock held: %v", err)
+	}
+	after, err := store.LoadState(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Core.PID != 1111 {
+		t.Fatalf("state core pid = %d, want 1111 (write-back must be skipped when lock is held)", after.Core.PID)
 	}
 }
 
@@ -349,69 +387,9 @@ func TestWaitLoopTunHealthNotify(t *testing.T) {
 
 // TestWatcherTunBranchBeforeAppliedEarlyReturn watcher TUN 分支挂点（§2.3，F14）：
 // applied=false 早退之前——tun_enabled + 失联连续 2 tick → 通知；同周期不重复。
-func TestWatcherTunBranchBeforeAppliedEarlyReturn(t *testing.T) {
-	resetLastApply(t)
-	notified := stubWatcherNotifier(t)
-	home := paths.Home(stubSocketDir(t))
-	seedRuntimeInputs(t, home)
-	settings := store.DefaultSettings()
-	settings.TunEnabled = true
-	if err := store.SaveSettings(home, settings); err != nil {
-		t.Fatal(err)
-	}
-	st := store.DefaultState()
-	st.SysProxy.Applied = false // sysproxy off 正是 TUN 常见形态（早退分支）
-	if err := store.SaveState(home, st); err != nil {
-		t.Fatal(err)
-	}
-	w := newWatcher(home, &watcherFakeRunner{})
-
-	if err := w.tick(); err != nil { // tick 1：失联计数 1，不通知
-		t.Fatalf("tick 1: %v", err)
-	}
-	if got := notified.List(); len(got) != 0 {
-		t.Fatalf("one failing tick must not notify: %v", got)
-	}
-	if err := w.tick(); err != nil { // tick 2：连续 2 → 通知
-		t.Fatalf("tick 2: %v", err)
-	}
-	if got := notified.List(); len(got) != 1 {
-		t.Fatalf("notified = %v, want exactly one", got)
-	}
-	if err := w.tick(); err != nil { // tick 3：同周期不重复通知
-		t.Fatalf("tick 3: %v", err)
-	}
-	if got := notified.List(); len(got) != 1 {
-		t.Fatalf("notified = %v, want still one per episode", got)
-	}
-}
-
-// TestWatcherTunReachableResets core 恢复可达 → 失联计数复位（永不误报）。
-func TestWatcherTunReachableResets(t *testing.T) {
-	resetLastApply(t)
-	notified := stubWatcherNotifier(t)
-	home := paths.Home(stubSocketDir(t))
-	seedRuntimeInputs(t, home)
-	settings := store.DefaultSettings()
-	settings.TunEnabled = true
-	if err := store.SaveSettings(home, settings); err != nil {
-		t.Fatal(err)
-	}
-	st := store.DefaultState()
-	if err := store.SaveState(home, st); err != nil {
-		t.Fatal(err)
-	}
-	listenVersionStub(t, home)
-	w := newWatcher(home, &watcherFakeRunner{})
-	for i := 0; i < 3; i++ {
-		if err := w.tick(); err != nil {
-			t.Fatalf("tick %d: %v", i+1, err)
-		}
-	}
-	if got := notified.List(); len(got) != 0 {
-		t.Fatalf("reachable core must never notify: %v", got)
-	}
-}
+// 批⑫ B2：watcher 的 tunWatch 职责已删除（tunHealthLoop 5s 环独占）——原
+// TestWatcherTunBranchBeforeAppliedEarlyReturn / TestWatcherTunReachableResets
+// 随职责移除；TUN 健康通知由 TestWaitLoopTunHealthNotify 覆盖。
 
 // TestSettingsSetTunEnabledRejected settings set 双入口封死（§2.2）：报错指引
 // `tradewind tun`，settings 不变。

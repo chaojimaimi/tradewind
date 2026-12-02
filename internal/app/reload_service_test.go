@@ -250,8 +250,8 @@ func TestReloadViaServiceTransportFailureDegrades(t *testing.T) {
 	if seq := svc.callSequence(); seq != "reload,stop,start" {
 		t.Fatalf("call sequence = %q, want reload,stop,start (degrade after transport failure)", seq)
 	}
-	if len(svc.starts) != 1 || svc.starts[0] != 2 {
-		t.Fatalf("degrade start gens = %v, want [2] (state generation 1 + 1)", svc.starts)
+	if len(svc.starts) != 1 || svc.starts[0] != 1 {
+		t.Fatalf("degrade start gens = %v, want [1] (same generation as state, batch12 B1)", svc.starts)
 	}
 	if out := progress.String(); !strings.Contains(out, "degrading to core restart") {
 		t.Fatalf("progress = %q, want the degrade notice", out)

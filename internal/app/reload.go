@@ -135,9 +135,13 @@ func degradeRestartW(home paths.Home, secret string, progress io.Writer) error {
 	return errors.New("app: core did not come back after degrade restart; run `tradewind start`")
 }
 
-// degradeRestartTun TUN 形态降级重启：服务 stop → 服务 start（generation+1——
-// 同 socket 串行请求，stop 已停核、start 新代际准入，幂等仲裁不拦）→ /version
-// 轮询就绪。服务不可达 → 显式报错指引（不静默半重启）。
+// degradeRestartTun TUN 形态降级重启：服务 stop → 服务 start（同代际——批⑫ B1）→
+// /version 轮询就绪。服务不可达 → 显式报错指引（不静默半重启）。
+//
+// WHY 用同代际而不是 +1（批⑫ B1）：handleStop 已把服务 curGen 归零（server.go:401），
+// 同代际可准入；而 +1 会让服务侧 curGen 超前 state 一代——此后正常 `tradewind start`
+// 用 state.G+1 撞上 `<= curGen` 被拒（server.go:292-294），报错指引恰好是 start 本身，
+// 形成「start 让你 start」的死循环。state 是代际唯一持久来源，必须与服务侧一致。
 func degradeRestartTun(home paths.Home, st store.State, secret string, progress io.Writer) error {
 	if !serviceConfigInstalled() {
 		return errors.New("app: TUN core degrade needs the privileged service; run `tradewind tun status` or `tradewind tun reinstall`")
@@ -151,7 +155,13 @@ func degradeRestartTun(home paths.Home, st store.State, secret string, progress 
 	} else if !resp.OK {
 		return fmt.Errorf("app: tun degrade stop refused: %s", resp.Error)
 	}
-	resp, err := cl.Start(st.Core.Generation + 1)
+	// 防御：running 会话的 state 代际至少为 1（postHandshake 写 st.G+1）；旧盘异常
+	// 出现 0 时按 1 准入（start 要求 > curGen=0）。
+	generation := st.Core.Generation
+	if generation <= 0 {
+		generation = 1
+	}
+	resp, err := cl.Start(generation)
 	if err != nil {
 		return fmt.Errorf("app: tun degrade start: %w; run `tradewind tun status`", err)
 	}
@@ -160,6 +170,20 @@ func degradeRestartTun(home paths.Home, st store.State, secret string, progress 
 	}
 	if !waitCoreReady(formSockPath(true, home), secret, degradeWaitTimeout) {
 		return errors.New("app: core did not come back after degrade restart; run `tradewind start`")
+	}
+	// best-effort 回写 PID（批⑫ B1）：调用方可能已持 mutation.lock（add/update/subs/
+	// settings）→ TryAcquire 失败就跳过，与 onCoreSpawned 同款；代际已一致，PID 漂移
+	// 不再构成死锁面，跳过只影响 cleanupResidues 的旧 pid 判活（旧 pid 已死，无碍）。
+	if resp.PID > 0 {
+		if lock, lerr := TryAcquireMutationLock(home); lerr == nil {
+			if cur, serr := store.LoadState(home); serr == nil {
+				cur.Core.PID = resp.PID
+				if serr := store.SaveState(home, cur); serr != nil {
+					fmt.Fprintf(progress, "warning: write degraded core pid: %v\n", serr)
+				}
+			}
+			lock.Release()
+		}
 	}
 	fmt.Fprintln(progress, "core restarted with new config")
 	return nil
