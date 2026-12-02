@@ -70,7 +70,9 @@ private struct PopoverHeadView: View {
             // 竞态丢色（M3-plan §3.3.1 的"接受系统色"预案被真机证伪——macOS 26 无 tint
             // 即灰轨且首开必现，2026-11-19 用户截图实锤），自绘为确定性修复
             SwitchPill(isOn: masterBinding, accessibilityLabel: "Tradewind 主开关")
-                .disabled(model.busy)
+                // 批⑫ c5（C3）：bridge 缺失（CLI 不可用/DMG 直启）时禁用——此前可点
+                // 但 toggleMaster 的 guard 静默 return，用户看不到任何反应。
+                .disabled(model.busy || !model.controlPlaneAvailable)
         }
         .padding(.bottom, 4)
     }

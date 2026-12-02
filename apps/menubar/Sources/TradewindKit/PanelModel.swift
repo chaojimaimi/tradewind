@@ -77,8 +77,23 @@ final class PanelModel: ObservableObject {
     @Published var busy = false
     /// 操作失败的用户可读提示（toast 位）；自动 3s 清除
     @Published var toast: String?
-    /// 出站模式切换在途守卫（批⑪ c9，S8）：在途时拒绝重入——seg 连点不再并发双写
-    private var modeInFlight = false
+    /// 出站模式切换在途守卫（批⑪ c9，S8；批⑫ c6 提 published 供 seg 禁用）：
+    /// 在途时拒绝重入——seg 连点不再并发双写。
+    @Published private(set) var modeInFlight = false
+    /// 测速在途守卫（批⑫ c6，C4）：从 busy 拆出——300s 测速档不再禁用主开关/代理/TUN。
+    @Published private(set) var latencyInFlight = false
+    /// 系统代理/TUN 在途守卫（批⑫ c5，C7）：快速正向→反向连点会并发两个 CLI 争锁，
+    /// 完成序不保证、最终态可能与末次点击相反。
+    @Published private(set) var sysProxyInFlight = false
+    @Published private(set) var tunInFlight = false
+    /// bridge 可用性（批⑫ c5，C3）：CLI 缺失/DMG 直启回退面——false 时控件应禁用，
+    /// 而不是可点击后 `guard let bridge` 静默 return。
+    var controlPlaneAvailable: Bool { bridge != nil }
+    /// 退出动作缝（批⑫ c5，C2）：stop 失败分支不得退出；测试注入断言未调用。
+    var terminateApp: () -> Void = { NSApp.terminate(nil) }
+    /// 节点名 → 旗帜缓存（批⑫ c7，D3）：refreshGroups 每 5s 重建全部组时复用，
+    /// CountryFlag 扫描较重（中文别名 + uppercased + 城市表）。
+    private(set) var flagCache: [String: String] = [:]
     /// 乐观值（v0.4.7 方案 B）：动作发起即翻转 UI，refresh 权威值落地后清除；
     /// 失败清除即视觉回退 + toast。nil = 无在途动作，一切以 report 权威值为准。
     /// WHY 2026-11-19 用户复测"点击仍有卡顿（较前减轻）"——async 化后主线程已不阻塞，
@@ -280,9 +295,14 @@ final class PanelModel: ObservableObject {
                 await refreshGroups()
             }
         } catch {
-            if !degraded { degraded = true }
+            // 批⑫ c5（C6）：仅在「成功→失败」迁移时提示一次（初值 degraded=true 时
+            // 已有横幅，不再刷屏）；超时/解码错走 failureToast 分类，不再误称
+            // 「CLI 不可用」、也不再每 5s 重发。
+            if !degraded {
+                degraded = true
+                showToast(failureToast(error, fallback: "状态获取失败"))
+            }
             traffic.attach(gateway: nil)
-            showToast("状态获取失败：CLI 不可用")
         }
     }
 
@@ -298,6 +318,7 @@ final class PanelModel: ObservableObject {
         defer { busy = false }
         do {
             if on {
+                var ready = false
                 try bridge.startCoreDetached()
                 showToast("Tradewind 已启动：内核就绪后自动刷新")
                 // WHY P2（2026-11-19 审查折入）：startCoreDetached 是纯 spawn，内核 socket
@@ -307,8 +328,13 @@ final class PanelModel: ObservableObject {
                 // 接管=运行）；5 轮仍未起则回落停止态（真未起，如实呈现，不无限乐观）。
                 for _ in 0..<5 {
                     await refresh()
-                    if running { break }
+                    if running { ready = true; break }
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
+                }
+                // 批⑫ c5（C1）：有界轮询仍未就绪 → 失败提示（此前静默回弹，
+                // 用户先看到"已启动"再看到变回停止、全程无解释）。
+                if !ready {
+                    showToast("启动失败：内核未就绪，请检查 tradewind status")
                 }
             } else {
                 try await bridge.stopCore()
@@ -340,7 +366,8 @@ final class PanelModel: ObservableObject {
     /// 等待期不回弹），连点/并发被 modeInFlight 拒绝；成功后保留到 refresh 权威值
     /// 落地再清，失败立即清除（视觉回退）+ toast。
     func setMode(_ mode: String) async {
-        guard let bridge, !modeInFlight else { return }
+        // 批⑫ c6（C8）：同值点击短路——重复点当前档不再 spawn CLI/排队 65s 写档。
+        guard let bridge, !modeInFlight, mode != effectiveMode else { return }
         modeInFlight = true
         defer { modeInFlight = false }
         pendingMode = mode
@@ -360,7 +387,10 @@ final class PanelModel: ObservableObject {
     /// 乐观更新（v0.4.7）：入口即置 pendingSysProxy 翻转 UI，CLI 失败清除（视觉回退）；
     /// 权威值追上后清除（交接给权威口径，批⑪ 域审 P3-1 同款条件清除防合流回弹）。
     func setSysProxy(on: Bool) async {
-        guard let bridge else { return }
+        // 批⑫ c5（C7）：在途拒绝重入——正/反向连点并发争锁，完成序不保证。
+        guard let bridge, !sysProxyInFlight else { return }
+        sysProxyInFlight = true
+        defer { sysProxyInFlight = false }
         pendingSysProxy = on
         do {
             try await bridge.sysProxy(on: on)
@@ -377,7 +407,11 @@ final class PanelModel: ObservableObject {
     /// 权威值追上后清除（批⑪ 域审 P3-1 同款条件清除）。
     /// WHY 不设 busy 独占重入守卫：Go 编排幂等（已是目标态 no-op），双发无害。
     func setTUN(on: Bool) async {
-        guard let bridge else { return }
+        // 批⑫ c5（C7）：在途拒绝重入（90s 编排窗口更长）；同向幂等无必要放行——
+        // 拒绝期间用户看到控件禁用态（tunInFlight）。
+        guard let bridge, !tunInFlight else { return }
+        tunInFlight = true
+        defer { tunInFlight = false }
         pendingTUN = on
         do {
             try await bridge.setTUN(enabled: on)
@@ -392,6 +426,8 @@ final class PanelModel: ObservableObject {
     /// 切换节点：PUT 成功后本地乐观更新（内核失败不更新，重拉修正）。
     func selectNode(_ node: String) async {
         guard let group = activeGroup, let bridge else { return }
+        // 批⑫ c6（C8）：点已选中节点短路——不再 spawn CLI、排队 mutation.lock、刷新。
+        guard node != group.currentNode else { return }
         do {
             try await bridge.select(group: group.id, node: node)
         } catch {
@@ -434,9 +470,11 @@ final class PanelModel: ObservableObject {
     /// 状态变化经 refreshGroups 徽标呈现——"选中最低延迟"对 fallback 优先级选主
     /// 是误导）。
     func testLatency() async {
-        guard let bridge, let group = activeGroup, !busy else { return }
-        busy = true
-        defer { busy = false }
+        // 批⑫ c6（C4）：独立在途守卫，不再用全局 busy——300s 档期间主开关/代理/TUN
+        // 仍可用（此前测速卡死时用户无法从壳内关闭系统代理）。
+        guard let bridge, let group = activeGroup, !latencyInFlight else { return }
+        latencyInFlight = true
+        defer { latencyInFlight = false }
         do {
             try await bridge.runDelay(group: group.id)
             let cleared = await unpinFixed(for: group) // 显式传被测组：防 await 期间换组致身份漂移
@@ -492,13 +530,16 @@ final class PanelModel: ObservableObject {
 
     /// 面板底部退出：停内核 + 精确还原代理 → 退壳。
     func stopCoreAndQuit() async {
-        guard let bridge else { NSApp.terminate(nil); return }
+        guard let bridge else { terminateApp(); return }
         do {
             try await bridge.stopCore()
         } catch {
-            showToast("停止失败，仅退出壳")
+            // 批⑫ c5（C2）：失败不退出——此前 toast 刚发布即 terminate（不可见），
+            // 而系统代理可能仍 applied、内核仍在跑。是否退出交还用户重新决策。
+            showToast("停止失败，已取消退出（系统代理可能未还原）")
+            return
         }
-        NSApp.terminate(nil)
+        terminateApp()
     }
 
     // MARK: 私有（数据整形）
@@ -524,9 +565,16 @@ final class PanelModel: ObservableObject {
             let newGroups = names.map { name in
                 let entry = proxies.proxies[name]!
                 let nodes = (entry.all ?? []).map { node in
-                    ProxyGroup.Node(id: node, name: node, delay: proxies.proxies[node]?.lastDelay,
-                                    isGroup: proxies.proxies[node]?.isGroup ?? false,
-                                    flag: CountryFlag.flag(for: node))
+                    let flag: String
+                    if let cached = flagCache[node] {
+                        flag = cached
+                    } else {
+                        flag = CountryFlag.flag(for: node)
+                        flagCache[node] = flag // 批⑫ c7（D3）：跨刷新复用，纯函数缓存
+                    }
+                    return ProxyGroup.Node(id: node, name: node, delay: proxies.proxies[node]?.lastDelay,
+                                           isGroup: proxies.proxies[node]?.isGroup ?? false,
+                                           flag: flag)
                 }
                 return ProxyGroup(
                     id: name,
@@ -548,7 +596,13 @@ final class PanelModel: ObservableObject {
                 )
             }
             if newGroups != groups { groups = newGroups }
-            activeGroupID = activeGroupID ?? groups.first?.id
+            // 批⑫ c7（D5）：仅 nil 或当前组已消失时写——同值赋值也会触发
+            // @Published objectWillChange，展开态每 5s 一次整树重估。
+            if let current = activeGroupID, groups.contains(where: { $0.id == current }) {
+                // 保持当前组
+            } else {
+                activeGroupID = groups.first?.id
+            }
             if degraded { degraded = false }
         } catch {
             if !groups.isEmpty { groups = [] }

@@ -58,7 +58,7 @@ struct CurrentNodeCard: View {
                     options: [("rule", "规则"), ("global", "全局"), ("direct", "直连")],
                     selection: modeBinding
                 )
-                .disabled(!model.running || model.busy)
+                .disabled(!model.running || model.busy || model.modeInFlight)
             }
         }
         .cardStyle()
@@ -203,7 +203,7 @@ struct ToggleGroupCard: View {
                 get: { model.effectiveSysProxy },
                 set: { newValue in Task { await model.setSysProxy(on: newValue) } }
             ),
-            disabled: !model.running || model.busy
+            disabled: !model.running || model.busy || model.sysProxyInFlight
         )
     }
 
@@ -218,7 +218,7 @@ struct ToggleGroupCard: View {
                 get: { model.effectiveTUN },
                 set: { newValue in Task { await model.setTUN(on: newValue) } }
             ),
-            disabled: model.busy
+            disabled: model.busy || model.tunInFlight || !model.controlPlaneAvailable
         )
     }
 }
@@ -301,7 +301,7 @@ struct GroupsCardView: View {
                             .font(.system(size: 11.5))
                     }
                     .controlSize(.small)
-                    .disabled(model.busy)
+                    .disabled(model.latencyInFlight)
                     .help("解除手动固定，恢复自动测速选择")
                 }
                 Button {
@@ -311,7 +311,7 @@ struct GroupsCardView: View {
                         .font(.system(size: 11.5))
                 }
                 .controlSize(.small)
-                .disabled(model.busy || model.groups.isEmpty)
+                .disabled(model.latencyInFlight || model.groups.isEmpty)
             }
             if model.degraded {
                 Text("面板数据不可用")
@@ -362,6 +362,8 @@ private struct GroupChips: View {
                             .foregroundStyle(group.id == model.activeGroupID ? Color.white : .secondary)
                     }
                     .buttonStyle(.plain)
+                    // 批⑫ c6（C9）：选中态对 VoiceOver 可见（颜色/底色对辅助技术无意义）。
+                    .accessibilityAddTraits(group.id == model.activeGroupID ? [.isSelected] : [])
                 }
             }
         }
@@ -438,6 +440,14 @@ private struct NodeRow: View {
                 content
             }
             .buttonStyle(.plain)
+            // 批⑫ c6（C9）：可点分支此前是裸 Button——VoiceOver 逐行听到旗帜/名称/
+            // 延迟/checkmark 碎片且不知当前选中；与非可选分支统一合并播报 + 选中 trait。
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel([node.name,
+                                 node.delay.map { "\($0) ms" },
+                                 selected ? "当前节点" : nil].compactMap { $0 }
+                .joined(separator: "，"))
+            .accessibilityAddTraits(selected ? [.isSelected] : [])
         } else {
             // 纯展示态：无 Button/hover/灰化；可访问性合并为单元素（节点名+延迟+当前态，
             // §13.3 去 Button 退化对策）
@@ -447,6 +457,7 @@ private struct NodeRow: View {
                                      node.delay.map { "\($0) ms" },
                                      selected ? "当前节点" : nil].compactMap { $0 }
                     .joined(separator: "，"))
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
         }
     }
 
