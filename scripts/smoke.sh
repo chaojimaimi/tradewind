@@ -36,11 +36,31 @@ TW="$WORK/tradewind"
 export TRADEDWIND_HOME="$TW_HOME"
 
 START_PID=""
+SHELL_PID=""
+SYS_PROXY_TOUCHED=0
 cleanup() {
-  if [[ -n "$START_PID" ]] && kill -0 "$START_PID" 2>/dev/null; then
-    kill -TERM "$START_PID" 2>/dev/null || true
-    sleep 1
-    kill -KILL "$START_PID" 2>/dev/null || true
+  # 批⑫ E3：统一收所有本脚本启动的进程（start 与阶段⑥壳）；优雅期最长 10s
+  # （start 的 SIGTERM 链要还原系统代理，旧实现 1s 就 SIGKILL 会截断 → 残代理）；
+  # 仍存活才强杀。随后若阶段③已接管系统代理，用 state 备份跑一次 stop 兜底还原
+  # （start 已死也执行；stop 读 state 的 applied=true 与备份）。
+  local pid waited=0 alive
+  for pid in ${START_PID:-} ${SHELL_PID:-}; do
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  while ((waited < 100)); do
+    alive=0
+    for pid in ${START_PID:-} ${SHELL_PID:-}; do
+      kill -0 "$pid" 2>/dev/null && alive=1
+    done
+    ((alive == 0)) && break
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  for pid in ${START_PID:-} ${SHELL_PID:-}; do
+    kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
+  done
+  if ((SYS_PROXY_TOUCHED)); then
+    "$TW" stop >/dev/null 2>&1 || true
   fi
   rm -rf "$TMP_ROOT"
 }
@@ -62,6 +82,9 @@ snapshot_sysproxy() {
     networksetup -getsecurewebproxy "$svc"
     networksetup -getsocksfirewallproxy "$svc"
     networksetup -getproxybypassdomains "$svc"
+    # 批⑫ E3：PAC 形态也必须进快照（-getautoproxyurl 同时给出 URL 与 Enabled）——
+    # 原快照漏 autoproxy，Restore 的 PAC 决策写错时 diff 仍相等（漏检）。
+    networksetup -getautoproxyurl "$svc"
   done
 }
 
@@ -381,6 +404,7 @@ d = json.load(open(sys.argv[1]))
 assert d["sys_proxy"]["applied"] is True, d["sys_proxy"]
 assert d["sys_proxy"]["services"] > 0, d["sys_proxy"]
 EOF
+SYS_PROXY_TOUCHED=1 # 批⑫ E3：从此点起 cleanup 必须兜底还原系统代理
 kill -TERM "$START_PID"
 WAITED=0
 while kill -0 "$START_PID" 2>/dev/null && ((WAITED < 100)); do

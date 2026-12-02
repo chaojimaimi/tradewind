@@ -65,6 +65,35 @@ generate_appcast() {
 EOF
 }
 
+# ---- 批⑫ E1/E2：部署段可测 helper（抽为纯函数供 release_test source 驱动）----------
+# resolve_install_path：解析本机 tradewind 落点——PATH 优先，其次 LaunchAgent plist 的
+# ProgramArguments[0]（autostart on 时钉的路径）。解析不到输出空串（调用方拒绝部署）。
+resolve_install_path() {
+  local path
+  path="$(command -v tradewind || true)"
+  if [ -z "$path" ]; then
+    local agent_plist="$HOME/Library/LaunchAgents/$LAUNCH_AGENT_LABEL.plist"
+    if [ -f "$agent_plist" ]; then
+      path="$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$agent_plist" 2>/dev/null || true)"
+    fi
+  fi
+  printf '%s\n' "$path"
+}
+
+# atomic_swap SRC DEST：同目录 tmp + rename 原子换装；失败清理 tmp、DEST 保持旧文件。
+atomic_swap() {
+  local src="$1" dest="$2" tmp="$2.tmp.$$"
+  if ! cp "$src" "$tmp" || ! chmod 0755 "$tmp" || ! mv -f "$tmp" "$dest"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+# core_is_running：stdin 读 status --json，断言 core.running && pid>0。
+core_is_running() {
+  python3 -c 'import json,sys; d=json.load(sys.stdin); c=d.get("core",{}); sys.exit(0 if c.get("running") and c.get("pid",0) > 0 else 1)'
+}
+
 # ---- 批⑨ P1-5（资产不齐不发布）：Sparkle 在位性判定 + 远端 release 探测/复核 ----------
 
 # sparkle_preflight_error：前置拦截与 DRY_RUN 镜像共用的拒绝文案（保持两处一字不差）
@@ -154,10 +183,17 @@ main() {
   [ $# -ge 1 ] || usage
   VERSION="$1"
   shift || true
-  case "$VERSION" in
-    v[0-9]*) ;; # tag 必须带 v 前缀（CLI 版本注入/git describe 语义一致）
-    *) echo "error: version must look like v0.5.0-m3e1, got '$VERSION'" >&2; exit 2 ;;
-  esac
+  # 批⑫ E8：版本白名单收紧——只允许 vX.Y.Z 与 -suffix，杜绝 `/`、`..`、XML 元字符
+  # 进入 dist 暂存路径（rm -rf）与 appcast/plist 文本。
+  if ! printf '%s' "$VERSION" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
+    echo "error: version must look like v0.5.0-m3e1, got '$VERSION'" >&2
+    exit 2
+  fi
+  # 真构建/发布前 tag 必须存在（DRY_RUN 是打 tag 前的预检，不校验）。
+  if [ "${DRY_RUN:-0}" != "1" ] && ! git -C "$REPO_ROOT" rev-parse --verify --quiet "refs/tags/$VERSION" > /dev/null; then
+    echo "error: tag $VERSION does not exist in the repo (create and push it first)" >&2
+    exit 2
+  fi
 
   UPLOAD=0
   NO_DEPLOY=0
@@ -212,6 +248,18 @@ main() {
     exit 1
   fi
 
+  # 批⑫ E4：build 号只算一次并显式传给 build.sh（与 appcast sparkle:version 同源）；
+  # 浅克隆/历史重写会让 rev-list --count 变小或恒 1 → Sparkle 静默不更新，故非
+  # DRY_RUN 必须拒绝浅克隆。
+  if [ "${DRY_RUN:-0}" != "1" ]; then
+    if [ "$(git -C "$REPO_ROOT" rev-parse --is-shallow-repository)" = "true" ]; then
+      echo "error: shallow clone; git rev-list --count is not monotonic — fetch the full history before releasing" >&2
+      exit 1
+    fi
+  fi
+  BUILD_NUMBER="$(git -C "$REPO_ROOT" rev-list --count HEAD)"
+  export BUILD_NUMBER
+
   # --- 1. 构建（CLI + app；版本注入单一来源，build.sh 同款 VERSION 语义） ----------
   echo "==> build (CLI + app, version $VERSION)"
   VERSION="$VERSION" "$REPO_ROOT/scripts/build.sh"
@@ -229,10 +277,25 @@ main() {
   [ -d "$DATA_DIR/ui" ] || { echo "error: $DATA_DIR/ui missing" >&2; exit 1; }
   cp "$DATA_DIR/bin/mihomo" "$DATA_DIR/bin/mihomo.sha256" "$STAGE/bin/"
   cp -R "$DATA_DIR/ui/." "$STAGE/ui/"
+  # 批⑫ E10：再分发的 mihomo（GPLv3）与 metacubexd（MIT）必须随产物交付许可证
+  # 副本（GPLv3 再分发要求）；仓内 third_party/ 为唯一来源。
+  mkdir -p "$STAGE/third_party"
+  cp "$REPO_ROOT/third_party/mihomo-GPL-3.0.txt" "$REPO_ROOT/third_party/metacubexd-LICENSE.txt" "$STAGE/third_party/"
 
   # 内核版本探测（NOTICE 用；-v 首行取 vX.Y.Z）
+  # 批⑫ E5：打包前校验 bin 与 sidecar 匹配（sidecar 首 64 字符是 hex），且 -v 必须
+  # 可解析——此前不校验（「known-good」只是注释）且 -v 失败静默猜 v1.19.34。
+  BIN_SHA="$(shasum -a 256 "$STAGE/bin/mihomo" | awk '{print $1}')"
+  SIDECAR_SHA="$(cut -c1-64 "$STAGE/bin/mihomo.sha256")"
+  if [ "$BIN_SHA" != "$SIDECAR_SHA" ]; then
+    echo "error: staged mihomo ($BIN_SHA) does not match its sidecar ($SIDECAR_SHA)" >&2
+    exit 1
+  fi
   MIHOMO_VER="$("$STAGE/bin/mihomo" -v 2>/dev/null | head -1 | grep -o 'v[0-9][0-9.]*' | head -1 || true)"
-  MIHOMO_VER="${MIHOMO_VER:-v1.19.34}"
+  if [ -z "$MIHOMO_VER" ]; then
+    echo "error: cannot determine staged mihomo version (bin/mihomo -v failed); refusing to guess" >&2
+    exit 1
+  fi
   cat > "$STAGE/NOTICE.txt" <<EOF
 Tradewind $VERSION (darwin arm64)
 
@@ -241,6 +304,7 @@ Tradewind $VERSION (darwin arm64)
   Tradewind.app      菜单栏壳（原生设置窗口/连接面板/快捷键/主题/Dock 集成）
   bin/mihomo         ${MIHOMO_VER}（该 tag 源码 GPLv3；主分支已转 MIT）
   ui/                metacubexd v1.275.2（MIT）
+  third_party/       mihomo GPLv3 与 metacubexd MIT 许可证全文
 对应源码：
   mihomo: https://github.com/MetaCubeX/mihomo/releases/tag/${MIHOMO_VER}
   metacubexd: https://github.com/MetaCubeX/metacubexd/releases/tag/v1.275.2
@@ -338,9 +402,8 @@ EOF
       echo "error: signature verification failed for $ZIP — abort before writing appcast" >&2
       exit 1
     }
-    # sparkle:version = build 号（与 build.sh CFBundleVersion 同源同式：同一 commit
-    # 的提交计数一致；单调递增保证 Sparkle 版本比较方向正确）
-    BUILD_NUMBER="$(git -C "$REPO_ROOT" rev-list --count HEAD)"
+    # sparkle:version = build 号（批⑫ E4：main 顶部一次计算并 export，与 build.sh 的
+    # CFBundleVersion 同源；单调递增保证 Sparkle 版本比较方向正确）
     echo "==> appcast.xml (sparkle:version=$BUILD_NUMBER)"
     # pubDate RFC 2822（BSD date 无 -R，手动格式 + LC_ALL 锁定星期/月份拼写）
     generate_appcast "$VERSION" "$BUILD_NUMBER" "$ED_SIG" "$ZIP_LEN" \
@@ -360,7 +423,7 @@ EOF
   mkdir -p "$DMG_STAGE"
   cp -R "$STAGE/Tradewind.app" "$DMG_STAGE/Tradewind.app"
   cp "$STAGE/tradewind" "$STAGE/NOTICE.txt" "$DMG_STAGE/"
-  cp -R "$STAGE/bin" "$STAGE/ui" "$DMG_STAGE/"
+  cp -R "$STAGE/bin" "$STAGE/ui" "$STAGE/third_party" "$DMG_STAGE/"
   ln -s /Applications "$DMG_STAGE/Applications"
 
   # DMG 签名身份探测（batch7-plan §4.1）：语义复刻 apps/menubar/build.sh 的签名探测段
@@ -411,6 +474,26 @@ EOF
   # 重跑即假成功。远端状态一律走 gh api 列表端点（草稿对具 push 权限者可见；不依赖
   # gh release view/upload 对草稿的 tag 解析）。
   if [ "$UPLOAD" -eq 1 ]; then
+    # 批⑫ E4：build 号必须严格大于线上 appcast 的 sparkle:version（Sparkle 只认
+    # 单调递增；浅克隆/历史重写会让 rev-list --count 倒退）。404=首次发布无基线。
+    APPCAST_FEED_URL="https://github.com/chaojimaimi/tradewind/releases/latest/download/appcast.xml"
+    REMOTE_APPCAST="$REPO_ROOT/dist/.remote-appcast.xml"
+    APPCAST_HTTP="$(curl -sS -o "$REMOTE_APPCAST" -w '%{http_code}' "$APPCAST_FEED_URL" 2>/dev/null || true)"
+    case "$APPCAST_HTTP" in
+      200)
+        REMOTE_BUILD="$(grep -o '<sparkle:version>[0-9][0-9]*</sparkle:version>' "$REMOTE_APPCAST" | head -1 | grep -o '[0-9][0-9]*' || true)"
+        if [ -n "$REMOTE_BUILD" ] && [ "$BUILD_NUMBER" -le "$REMOTE_BUILD" ]; then
+          echo "error: build number $BUILD_NUMBER <= published $REMOTE_BUILD ($APPCAST_FEED_URL); Sparkle would ignore this release" >&2
+          exit 1
+        fi
+        ;;
+      404) : ;; # 首次发布：无基线
+      *)
+        echo "error: cannot read remote appcast (HTTP ${APPCAST_HTTP:-none}); refusing to publish" >&2
+        exit 1
+        ;;
+    esac
+    rm -f "$REMOTE_APPCAST"
     # 权威复核（任何 gh 调用之前）：前置拦截看的是「工具在位」，这里看的是「资产真产出」
     # ——3.5 段任何环节之后清单为空都不许进 gh。
     if sparkle_required && [ "${#SPARKLE_ASSETS[@]}" -eq 0 ]; then
@@ -470,32 +553,45 @@ EOF
     exit 0
   fi
 
-  echo "==> deploy: stop → rm+cp → kickstart → health probe"
+  echo "==> deploy: stop → atomic swap → kickstart → health probe"
   tradewind stop || true
-  # rm+cp 新 inode（严禁 cp 原地覆写运行中二进制——SIGKILL exit 137）
-  INSTALL_PATH="/opt/homebrew/bin/tradewind"
-  rm -f "$INSTALL_PATH"
-  cp "$REPO_ROOT/dist/tradewind" "$INSTALL_PATH"
-  chmod 0755 "$INSTALL_PATH"
+  # 批⑫ E1：安装路径不硬编码——resolve_install_path（PATH → LaunchAgent plist）。
+  INSTALL_PATH="$(resolve_install_path)"
+  if [ -z "$INSTALL_PATH" ]; then
+    echo "error: cannot resolve installed tradewind path (not on PATH, no LaunchAgent plist); deploy skipped" >&2
+    exit 1
+  fi
+  # 相邻 tmp + rename 原子换装（同目录 rename；严禁 cp 原地覆写运行中二进制——SIGKILL 137）。
+  # 失败时旧文件原样（tmp 清理），不再有「旧文件已 rm、新文件没到」的窗口。
+  if ! atomic_swap "$REPO_ROOT/dist/tradewind" "$INSTALL_PATH"; then
+    echo "error: atomic swap to $INSTALL_PATH failed; old binary untouched" >&2
+    exit 1
+  fi
   # 换装后版本自证（防拷错产物）
   INSTALLED_VER="$("$INSTALL_PATH" version | head -1 | awk '{print $2}')"
   if [ "$INSTALLED_VER" != "$VERSION" ]; then
     echo "error: installed binary reports $INSTALLED_VER, want $VERSION" >&2
     exit 1
   fi
-  # kickstart 需在 rm+cp 之后；无 -k（对 wrapper 模式 -k 是 no-op）
-  launchctl kickstart "gui/$(id -u)/$LAUNCH_AGENT_LABEL"
-  # health 探测：status --json 退出码 0（desired=running 且内核健康）≤30s
+  # kickstart 仅当 agent 已加载；未加载只警告并跳过（CLI 换装已完成）。无 -k
+  # （对 wrapper 模式 -k 是 no-op）
+  if launchctl print "gui/$(id -u)/$LAUNCH_AGENT_LABEL" > /dev/null 2>&1; then
+    launchctl kickstart "gui/$(id -u)/$LAUNCH_AGENT_LABEL"
+  else
+    echo "warning: LaunchAgent $LAUNCH_AGENT_LABEL not loaded; core not restarted (run autostart on / tradewind start)"
+  fi
+  # health 探测（批⑫ E2）：必须断言 core.running && pid>0——status 的退出码在
+  # desired=stopped 时也是 0（刚 stop 过），换装后首帧 stopped 会假绿。
   echo "==> health probe"
   probe=0
   while [ "$probe" -lt 30 ]; do
-    if tradewind status --json > /dev/null 2>&1; then
+    if "$INSTALL_PATH" status --json 2>/dev/null | core_is_running; then
       echo "==> deployed $VERSION; core healthy"
       break
     fi
     probe=$((probe + 1))
     if [ "$probe" -ge 30 ]; then
-      echo "error: core did not become healthy within 30s (check launchd.err.log)" >&2
+      echo "error: core did not become running within 30s (check launchd.err.log)" >&2
       exit 1
     fi
     sleep 1

@@ -39,8 +39,11 @@ SKIPPED=0
 make_sandbox() {
   local s="$1"
   mkdir -p "$s/scripts" "$s/apps/menubar" "$s/fakebin" \
-    "$s/home/.sparkle" "$s/data/bin" "$s/data/ui" "$s/log"
+    "$s/home/.sparkle" "$s/data/bin" "$s/data/ui" "$s/log" "$s/third_party"
   cp "$SCRIPT" "$s/scripts/release.sh"
+  # 批⑫ E10：release.sh 从仓内 third_party/ 拷许可证 → 沙盒同样落位。
+  cp "$HERE/../third_party/mihomo-GPL-3.0.txt" \
+     "$HERE/../third_party/metacubexd-LICENSE.txt" "$s/third_party/"
   cat > "$s/scripts/build.sh" <<EOF
 #!/bin/sh
 set -eu
@@ -70,6 +73,19 @@ EOF
 # 伪 security：恒无可用签名身份（空清单+非零退出）→ release.sh 走"缺身份→
 # 警告跳过 DMG 签名"降级路径（DMG 照常产出）
 exit 1
+EOF
+  cat > "$s/fakebin/curl" <<'EOF'
+#!/bin/sh
+# 伪 curl（批⑫ E4）：默认 404=首次发布（无基线）；CURL_STUB_HTTP/CURL_STUB_BODY
+# 覆盖响应码与 -o 落盘内容（200 臂验 build 单调）。
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+done
+if [ -n "$out" ]; then printf '%s' "${CURL_STUB_BODY:-}" > "$out"; fi
+printf '%s' "${CURL_STUB_HTTP:-404}"
 EOF
   cat > "$s/fakebin/gh" <<'GHEOF'
 #!/bin/sh
@@ -316,15 +332,16 @@ GHEOF
 #!/bin/sh
 echo "stub mihomo v1.19.34"
 EOF
-  : > "$s/data/bin/mihomo.sha256"
+  # 批⑫ E5：sidecar 必须与 bin 匹配（release.sh 打包前校验）；不再留空文件。
+  shasum -a 256 "$s/data/bin/mihomo" | awk '{print $1}' > "$s/data/bin/mihomo.sha256"
   : > "$s/data/ui/index.html"
-  printf '#!/bin/sh\necho 42\n' > "$s/fakebin/git"
+  printf '#!/bin/sh\nif [ "${GIT_STUB_SHALLOW:-0}" = "1" ]; then echo true; else echo 42; fi\n' > "$s/fakebin/git"
   cp "$TMP/fakebin/sign_update" "$s/fakebin/sign_update"
   printf '#!/bin/sh\necho TESTEDPUBKEY\n' > "$s/fakebin/edpubkey" # EDPUBKEY_CMD stub
   printf '#!/bin/sh\necho "stub edpubkey failure" >&2\nexit 1\n' > "$s/fakebin/edpubkey-fail"
   chmod +x "$s/scripts/build.sh" "$s/apps/menubar/build.sh" "$s/data/bin/mihomo" \
     "$s/fakebin/git" "$s/fakebin/sign_update" "$s/fakebin/edpubkey" "$s/fakebin/edpubkey-fail" \
-    "$s/fakebin/hdiutil" "$s/fakebin/security" "$s/fakebin/gh"
+    "$s/fakebin/hdiutil" "$s/fakebin/security" "$s/fakebin/gh" "$s/fakebin/curl"
   : > "$s/home/.sparkle/tradewind.ed25519.priv" # 占位空文件：内容经 stub 间接化，绝不被读取
 }
 
@@ -339,6 +356,7 @@ run_chain() {
     EDPUBKEY_CMD="$edpubkey" \
     PATH="$s/fakebin:$PATH" \
     SIGN_UPDATE_LOG="$s/log/sign_update.log" \
+    GIT_STUB_SHALLOW="${GIT_STUB_SHALLOW:-0}" \
     bash "$s/scripts/release.sh" v9.9.9-test --no-deploy
 }
 
@@ -366,6 +384,9 @@ run_upload() {
     SIGN_UPDATE_LOG="$s/log/sign_update.log" \
     GH_LOG="$s/log/gh.log" \
     GH_FAKE="$s/ghfake" \
+    GIT_STUB_SHALLOW="${GIT_STUB_SHALLOW:-0}" \
+    CURL_STUB_HTTP="${CURL_STUB_HTTP:-404}" \
+    CURL_STUB_BODY="${CURL_STUB_BODY:-}" \
     bash "$s/scripts/release.sh" v9.9.9-test --upload --no-deploy "$@"
 }
 
@@ -693,6 +714,95 @@ else
   SKIPPED=1
   echo "SKIP: T14-T19 gh 上传链测试 (jq missing)"
 fi
+
+# —— 批⑫ E1/E2/E4/E5/E8/E10：部署 helper / 版本白名单 / build 单调 / 打包校验 / 许可证 ——
+# helper 单测：source release.sh（main 不跑）后直调纯函数。
+H="$(mktemp -d "$TMP/helper.XXXXXX")"
+mkdir -p "$H/bin" "$H/home/Library/LaunchAgents"
+printf '#!/bin/sh\nexit 0\n' > "$H/bin/tradewind"
+chmod +x "$H/bin/tradewind"
+got="$(HOME="$H/home" PATH="$H/bin:/usr/bin:/bin" bash -c 'source "$1"; resolve_install_path' _ "$SCRIPT")"
+[ "$got" = "$H/bin/tradewind" ] || fail "E1: resolve_install_path PATH arm = $got"
+cat > "$H/home/Library/LaunchAgents/io.github.chaojimaimi.tradewind.agent.plist" <<'PLEOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>ProgramArguments</key><array><string>/opt/custom/bin/tradewind</string></array></dict></plist>
+PLEOF
+got="$(HOME="$H/home" PATH="/usr/bin:/bin" bash -c 'source "$1"; resolve_install_path' _ "$SCRIPT")"
+[ "$got" = "/opt/custom/bin/tradewind" ] || fail "E1: resolve_install_path plist arm = $got"
+got="$(HOME="$H/nohome" PATH="/usr/bin:/bin" bash -c 'source "$1"; resolve_install_path' _ "$SCRIPT")"
+[ -z "$got" ] || fail "E1: resolve_install_path empty arm = $got"
+pass "E1: resolve_install_path PATH/plist/empty 三臂"
+
+printf 'new' > "$H/newbin"
+printf 'old' > "$H/dest"
+bash -c 'source "$1"; atomic_swap "$2" "$3"' _ "$SCRIPT" "$H/newbin" "$H/dest"
+[ "$(cat "$H/dest")" = "new" ] || fail "E1: atomic_swap must replace dest"
+if bash -c 'source "$1"; atomic_swap "$2" "$3"' _ "$SCRIPT" "$H/newbin" "$H/missing/dest"; then
+  fail "E1: atomic_swap must fail when dest parent missing"
+fi
+pass "E1: atomic_swap 成功/失败"
+
+if ! echo '{"core":{"running":true,"pid":7}}' \
+    | bash -c 'source "$1"; core_is_running' _ "$SCRIPT"; then
+  fail "E2: core_is_running must accept running+pid"
+fi
+if echo '{"core":{"running":false,"pid":0}}' \
+    | bash -c 'source "$1"; core_is_running' _ "$SCRIPT"; then
+  fail "E2: core_is_running must reject stopped"
+fi
+if echo '{"core":{"running":true,"pid":0}}' \
+    | bash -c 'source "$1"; core_is_running' _ "$SCRIPT"; then
+  fail "E2: core_is_running must reject pid=0"
+fi
+pass "E2: core_is_running 三臂（stopped/pid=0 不再假绿）"
+
+B="$(mktemp -d "$TMP/ver.XXXXXX")"
+for bad in 'v0/../../x' 'v1.2.3&x' 'v1.2'; do
+  if HOME="$B" TRADEDWIND_HOME="$B/data" PATH="/usr/bin:/bin" \
+      bash "$SCRIPT" "$bad" --no-deploy > "$B/out" 2>&1; then
+    fail "E8: version '$bad' must be rejected"
+  fi
+  grep -q 'version must look like' "$B/out" || fail "E8: version '$bad' missing message"
+done
+[ ! -e "$B/dist" ] || fail "E8: rejected version must not create dist"
+pass "E8: 版本白名单拒绝 / .. XML 元字符（exit 2 无副作用）"
+
+[ -f "$S4/dist/pkg-v9.9.9-test/third_party/mihomo-GPL-3.0.txt" ] \
+  || fail "E10: GPL text not staged"
+[ -f "$S4/dist/pkg-v9.9.9-test/third_party/metacubexd-LICENSE.txt" ] \
+  || fail "E10: metacubexd license not staged"
+pass "E10: third_party 许可证随 staging 打包"
+
+S9="$(mktemp -d "$TMP/sandbox.XXXXXX")"
+make_sandbox "$S9"
+printf '%064d\n' 0 > "$S9/data/bin/mihomo.sha256"
+if run_chain "$S9" > "$S9/out" 2>&1; then
+  fail "E5: mismatched sidecar must fail packaging"
+fi
+grep -q 'does not match its sidecar' "$S9/out" || fail "E5: missing mismatch message"
+pass "E5: sidecar/bin 不匹配 → 打包前拒绝"
+
+S10="$(mktemp -d "$TMP/sandbox.XXXXXX")"
+make_sandbox "$S10"
+printf 'TESTEDPUBKEY\n' > "$S10/pub.txt"
+if CURL_STUB_HTTP=200 CURL_STUB_BODY='<sparkle:version>43</sparkle:version>' \
+    run_upload "$S10" sparkle > "$S10/out" 2>&1; then
+  fail "E4: local build 42 must be rejected against published 43"
+fi
+grep -q 'build number 42 <= published 43' "$S10/out" || fail "E4: missing monotonic error"
+if [ -s "$S10/log/gh.log" ]; then
+  fail "E4: monotonic check must abort before any gh call"
+fi
+pass "E4: 线上 appcast 43 > 本地 42 → 拒绝且 gh 零调用"
+
+S11="$(mktemp -d "$TMP/sandbox.XXXXXX")"
+make_sandbox "$S11"
+if GIT_STUB_SHALLOW=1 run_chain "$S11" > "$S11/out" 2>&1; then
+  fail "E4: shallow clone must be rejected before build"
+fi
+grep -q 'shallow clone' "$S11/out" || fail "E4: missing shallow-clone message"
+pass "E4: 浅克隆拒绝（build 号不单调）"
 
 if [ "$SKIPPED" -eq 1 ]; then
   echo "ALL PASS (release.sh tests; 1 section skipped)"

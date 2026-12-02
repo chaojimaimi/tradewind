@@ -24,9 +24,10 @@ CONFIG="${CONFIG:-release}"
 APP="$DIR/dist/Tradewind.app"
 # CFBundleVersion=build 号（batch5 §3.1：git 提交计数，单调递增；ShortVersionString
 # 保持 $VERSION。F2 已证 CFBundleVersion 全仓无消费点——壳只读 ShortVersionString、
-# Go 比对用 ldflags version，改 build 号零回归。appcast sparkle:version 同源同值，
-# release.sh 以同式计算）
-BUILD_NUMBER="$(git -C "$REPO_ROOT" rev-list --count HEAD)"
+# Go 比对用 ldflags version，改 build 号零回归。appcast sparkle:version 同源同值）
+# 批⑫ E4：release.sh 统一计算并 export BUILD_NUMBER——两份脚本不再各自跑公式，
+# 避免「CFBundleVersion 与 appcast sparkle:version 漂移 → Sparkle 拒绝更新」。
+BUILD_NUMBER="${BUILD_NUMBER:-$(git -C "$REPO_ROOT" rev-list --count HEAD)}"
 SIGN_IDENTITY="${SIGN_IDENTITY:-Tradewind Developer}"
 # 签名钥匙串（批⑥ signing identity）：scripts/make-signing-identity.sh 的产物（默认落点
 # 与该脚本一致；EdDSA 私钥同在 ~/.sparkle 的既有约定）。
