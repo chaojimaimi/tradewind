@@ -208,18 +208,13 @@ func upsertSelection(sels []store.ProxySelection, group, node string, pinned boo
 }
 
 // pinnedFromKernel 是 Select 的补读判定（触发一，批⑥b §4.8）：PUT 成功后再 GET
-// /proxies 取该组条目，按 selectionPinned 决定记录的 pinned。补读失败、或返回里
-// 没有这个组 → pinned 沿用该组旧记录的值，并告警一行（stderr）——选择已经生效，
-// select 本身不算失败。
+// /proxies/{group} 取该组条目（批⑫ P5：单组读取，不再拉全量代理图），按
+// selectionPinned 决定记录的 pinned。补读失败 → pinned 沿用该组旧记录的值，并
+// 告警一行（stderr）——选择已经生效，select 本身不算失败。
 func pinnedFromKernel(ctx context.Context, client *core.Client, group string, old []store.ProxySelection) bool {
-	proxies, err := client.GetProxies(ctx)
+	entry, err := client.GetProxy(ctx, group)
 	if err != nil {
 		fmt.Fprintf(replayWarnW, "warning: 节点选择固定标记读取失败（%v），%q 的 pinned 沿用旧记录\n", err, group)
-		return oldPinned(old, group)
-	}
-	entry, ok := proxies[group]
-	if !ok {
-		fmt.Fprintf(replayWarnW, "warning: 节点选择固定标记读取失败（组不在 GET /proxies 返回里），%q 的 pinned 沿用旧记录\n", group)
 		return oldPinned(old, group)
 	}
 	return selectionPinned(entry)

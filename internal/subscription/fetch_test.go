@@ -98,3 +98,22 @@ func TestFetchErrorMasksQueryToken(t *testing.T) {
 		t.Fatalf("err = %v, must not leak token", err)
 	}
 }
+
+// TestFetchRejectsBodyOverLimit 批⑫ B7：恰读 maxSubSize 曾静默截断——16–32MiB
+// 订阅（Validate 闸门允许）会以误导性 yaml 错误失败；现在必须显式报 "too large"。
+func TestFetchRejectsBodyOverLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		chunk := strings.Repeat("x", 1<<20)
+		for i := 0; i <= maxSubSize>>20; i++ { // maxSubSize+1 MiB
+			if _, err := w.Write([]byte(chunk)); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	if _, err := Fetch(context.Background(), srv.Client(), srv.URL); err == nil ||
+		!strings.Contains(err.Error(), "too large") {
+		t.Fatalf("err = %v, want body-too-large", err)
+	}
+}

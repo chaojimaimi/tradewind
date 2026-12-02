@@ -179,6 +179,22 @@ func (c *Client) GetProxies(ctx context.Context) (map[string]Proxy, error) {
 	return res.Proxies, nil
 }
 
+// GetProxy 读取单个代理/组条目：GET /proxies/{name}（mihomo 原生单条语义）。
+// WHY（批⑫ P5）：select 的 pinned 补读只需要目标组；此前走 GetProxies 全量图
+// （300 节点 ~277KB，1000 节点 ~900KB）——单组 KB 级，且每次点选节点都会触发。
+// 组名经 url.PathEscape（与 SelectProxy/UnpinProxy 同口径）。
+func (c *Client) GetProxy(ctx context.Context, name string) (Proxy, error) {
+	data, err := c.do(ctx, http.MethodGet, "/proxies/"+url.PathEscape(name), nil)
+	if err != nil {
+		return Proxy{}, err
+	}
+	var p Proxy
+	if err := json.Unmarshal(data, &p); err != nil {
+		return Proxy{}, fmt.Errorf("core: parse /proxies/{name}: %w", err)
+	}
+	return p, nil
+}
+
 // SelectProxy 切换组内节点：PUT /proxies/{group}，body {"name": node}（M1-plan §5.1）。
 // 组名经 url.PathEscape——emoji/空格必须编码为单个 path 段。
 func (c *Client) SelectProxy(ctx context.Context, group, node string) error {

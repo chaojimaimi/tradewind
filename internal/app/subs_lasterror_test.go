@@ -102,7 +102,7 @@ func TestUpdateOneSuccessClearsLastError(t *testing.T) {
 	}
 
 	settings := store.DefaultSettings()
-	if err := updateOne(context.Background(), home, settings, &idx.Items[0]); err != nil {
+	if _, err := updateOne(context.Background(), home, settings, &idx.Items[0]); err != nil {
 		t.Fatalf("updateOne: %v", err)
 	}
 	if idx.Items[0].LastError != "" || idx.Items[0].LastErrorAt != 0 {

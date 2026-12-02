@@ -34,6 +34,23 @@ func TestSelectRecordsPinnedForAutoGroups(t *testing.T) {
 		}}`))
 	})
 	mux.HandleFunc("/proxies/", func(w http.ResponseWriter, r *http.Request) {
+		// 批⑫ P5：补读改为 GET /proxies/{group} 单组——按方法分流（PUT/DELETE 为
+		// 选择/解除动作，GET 返回该组条目；getOK=false 时 500）。
+		if r.Method == http.MethodGet {
+			if !getOK {
+				http.Error(w, "boom", http.StatusInternalServerError)
+				return
+			}
+			switch r.URL.Path {
+			case "/proxies/auto":
+				w.Write([]byte(`{"name":"auto","type":"URLTest","now":"节点X","fixed":"节点X"}`))
+			case "/proxies/sel":
+				w.Write([]byte(`{"name":"sel","type":"Selector","now":"节点S"}`))
+			default:
+				http.NotFound(w, r)
+			}
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 	home, cleanup := newStubCore(t, mux)

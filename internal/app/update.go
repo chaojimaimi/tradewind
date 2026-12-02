@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -45,6 +46,7 @@ func Update(ctx context.Context, home paths.Home, target string) error {
 	}
 	var updated, skipped []string
 	var errs []error
+	changedAny := false
 	for _, uid := range uids {
 		item, ok := idx.ByUID(uid)
 		if !ok {
@@ -54,12 +56,16 @@ func Update(ctx context.Context, home paths.Home, target string) error {
 			skipped = append(skipped, fmt.Sprintf("%s (%s): file-type, nothing to update", uid, item.Name))
 			continue
 		}
-		if err := updateOne(ctx, home, settings, item); err != nil {
+		changed, err := updateOne(ctx, home, settings, item)
+		if err != nil {
 			// 单个失败不中断其余（与订阅批量更新语义一致）
 			errs = append(errs, fmt.Errorf("app: update %s (%s): %w", uid, item.Name, err))
 			continue
 		}
 		updated = append(updated, fmt.Sprintf("%s (%s)", uid, item.Name))
+		if changed {
+			changedAny = true
+		}
 	}
 	for _, s := range skipped {
 		fmt.Println("skip:", s)
@@ -76,8 +82,13 @@ func Update(ctx context.Context, home paths.Home, target string) error {
 		return errors.Join(errs...)
 	}
 	fmt.Println("updated:", strings.Join(updated, ", "))
-	if relErr := ReloadIfRunning(ctx, home); relErr != nil {
-		errs = append(errs, relErr)
+	// 批⑫ P4：内容全部未变时跳过合成+热重载（与调度器 changed==0 短路对齐）。
+	if changedAny {
+		if relErr := ReloadIfRunning(ctx, home); relErr != nil {
+			errs = append(errs, relErr)
+		}
+	} else {
+		fmt.Println("update: content unchanged; skip core reload")
 	}
 	return errors.Join(errs...)
 }
@@ -147,19 +158,25 @@ const fetchTimeout = 30 * time.Second
 // mihomo -t——"落盘后校验"失败会留下换血后的订阅文件，校验必须前置于写盘；
 // 失败=更新中止，旧文件旧 current 原样。
 // 成功拉取即刷新 Updated（无论内容是否变更）——调度器 due 判据依赖该语义（v1.2）。
-func updateOne(ctx context.Context, home paths.Home, settings store.Settings, item *store.ProfileItem) error {
+// 批⑫ P4：内容与磁盘相同（多数机场每日内容不变）时跳过 precheck/SaveProfileFile，
+// 返回 changed=false——调用方据此跳过合成与热重载。
+func updateOne(ctx context.Context, home paths.Home, settings store.Settings, item *store.ProfileItem) (bool, error) {
+	before := fileSHA256(home.ProfileFile(item.File))
 	res, err := fetchForUpdate(ctx, home, settings, item.URL)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := subscription.Validate(res.Body); err != nil {
-		return err
+		return false, err
 	}
-	if err := precheckCandidateBytes(home, item.UID, res.Body); err != nil {
-		return err
-	}
-	if err := store.SaveProfileFile(home, item.File, res.Body); err != nil {
-		return err
+	changed := before != fmt.Sprintf("%x", sha256.Sum256(res.Body))
+	if changed {
+		if err := precheckCandidateBytes(home, item.UID, res.Body); err != nil {
+			return false, err
+		}
+		if err := store.SaveProfileFile(home, item.File, res.Body); err != nil {
+			return false, err
+		}
 	}
 	item.Updated = time.Now().Unix()
 	// 批⑩ P2-11：手动成功同样清除（手动失败走 CLI 错误→壳 toast，不落 LastError）
@@ -170,7 +187,7 @@ func updateOne(ctx context.Context, home paths.Home, settings store.Settings, it
 			Total: res.Extra.Total, Expire: res.Extra.Expire,
 		}
 	}
-	return nil
+	return changed, nil
 }
 
 // resolveTargets 把 target 关键字解析为 uid 列表。

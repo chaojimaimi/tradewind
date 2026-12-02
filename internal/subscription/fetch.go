@@ -56,9 +56,14 @@ func Fetch(ctx context.Context, client *http.Client, url string) (Result, error)
 	if resp.StatusCode != http.StatusOK {
 		return Result{}, fmt.Errorf("subscription: fetch %s: status %d", sanitizeURL(url), resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSubSize))
+	// 批⑫ B7：读 maxSubSize+1 并显式检测超限——此前恰好读满 16MiB 即静默截断，
+	// 16–32MiB 的订阅（Validate 闸门允许）会以误导性的 yaml 解析错误失败。
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSubSize+1))
 	if err != nil {
 		return Result{}, fmt.Errorf("subscription: read body: %w", err)
+	}
+	if int64(len(body)) > maxSubSize {
+		return Result{}, fmt.Errorf("subscription: fetch %s: body too large (> %d bytes)", sanitizeURL(url), maxSubSize)
 	}
 	res := Result{Body: body}
 	if raw := resp.Header.Get("subscription-userinfo"); raw != "" {

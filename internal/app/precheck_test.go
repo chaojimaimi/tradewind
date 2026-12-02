@@ -129,7 +129,7 @@ func TestUpdatePrecheckFailureKeepsOldFile(t *testing.T) {
 	}
 	idx, _ = store.LoadIndex(home)
 	item, _ = idx.ByUID("old01")
-	err = updateOne(context.Background(), home, settings, item)
+	_, err = updateOne(context.Background(), home, settings, item)
 	if err == nil || !strings.Contains(err.Error(), "目标订阅合成后未通过 mihomo -t 校验，已保持当前状态不变") {
 		t.Fatalf("err = %v, want precheck failure", err)
 	}
@@ -172,7 +172,7 @@ func TestUpdatePrecheckPassesWritesFile(t *testing.T) {
 	}
 	idx, _ = store.LoadIndex(home)
 	item, _ = idx.ByUID("old01")
-	if err := updateOne(context.Background(), home, settings, item); err != nil {
+	if _, err := updateOne(context.Background(), home, settings, item); err != nil {
 		t.Fatalf("updateOne with passing check: %v", err)
 	}
 	data, err := os.ReadFile(home.ProfileFile("old01.yaml"))

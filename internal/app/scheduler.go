@@ -206,15 +206,21 @@ func autoUpdateItem(ctx context.Context, home paths.Home, settings store.Setting
 	if err != nil {
 		return false, err
 	}
+	changed := before != fmt.Sprintf("%x", sha256.Sum256(res.Body))
 	if err := subscription.Validate(res.Body); err != nil {
+		// 批⑫ B6：拉取已成功（200 + 已读流量），Validate 拒绝同样刷新 Updated——
+		// 与下方 precheck 分支对齐，否则坏内容（如 HTML 拦截页）每 tick 被重拉。
+		item.Updated = time.Now().Unix()
 		return false, err
 	}
-	if err := precheckCandidateBytes(home, item.UID, res.Body); err != nil {
-		item.Updated = time.Now().Unix() // 拒绝仍刷新：防坏内容变成每 tick 重拉（§2.1 决策 2）
-		return false, err
-	}
-	if err := store.SaveProfileFile(home, item.File, res.Body); err != nil {
-		return false, err
+	if changed {
+		if err := precheckCandidateBytes(home, item.UID, res.Body); err != nil {
+			item.Updated = time.Now().Unix() // 拒绝仍刷新：防坏内容变成每 tick 重拉（§2.1 决策 2）
+			return false, err
+		}
+		if err := store.SaveProfileFile(home, item.File, res.Body); err != nil {
+			return false, err
+		}
 	}
 	item.Updated = time.Now().Unix()
 	if res.HasExtra {
@@ -223,7 +229,7 @@ func autoUpdateItem(ctx context.Context, home paths.Home, settings store.Setting
 			Total: res.Extra.Total, Expire: res.Extra.Expire,
 		}
 	}
-	return before != fmt.Sprintf("%x", sha256.Sum256(res.Body)), nil
+	return changed, nil
 }
 
 // fileSHA256 文件内容摘要；文件缺失/读失败返回占位串（调用方视作"内容未知"→ 有变更）。
