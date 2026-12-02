@@ -155,7 +155,7 @@ fittingSize 路径下 maxHeight 收缩为 0 致整块不渲染）；延迟徽标
 ## 开发
 
 ```bash
-go test ./...                      # Go 门禁（gofmt / vet / test）
-cd apps/menubar && swift test      # 壳门禁（swift build + swift test）
+scripts/check.sh                   # 统一门禁：gofmt / vet / go test / -race 6 包 / 脚本语法 / release_test
+scripts/check.sh --with-swift      # 追加壳门禁（swift build + swift test 全量；勿 --filter）
 scripts/smoke.sh                   # 六阶段 E2E（阶段③实接管系统代理并精确还原）
 ```

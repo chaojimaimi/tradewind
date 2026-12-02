@@ -50,8 +50,27 @@ func TestVerifyBinaryMissingBinary(t *testing.T) {
 	}
 }
 
+// TestFallbackSHA256MatchesGolden 批⑫ E6：默认断言离线 golden（testdata），不再
+// 读真实用户数据目录——此前「文件不存在 skip / 本机换核必红」，测试结果三态取决于
+// 机器（干净机假绿、跑过 self-update --core 的机器必红），既不能稳定守护常量、
+// 也不能作发布门禁。golden 与常量由换核提交同时改两处。
+func TestFallbackSHA256MatchesGolden(t *testing.T) {
+	data, err := os.ReadFile("testdata/mihomo.sha256")
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	golden := strings.TrimSpace(strings.SplitN(string(data), "\n", 2)[0])
+	if FallbackSHA256 != golden {
+		t.Fatalf("FallbackSHA256 = %s, golden = %s (update both when bumping the core)", FallbackSHA256, golden)
+	}
+}
+
+// TestFallbackSHA256MatchesShippedBinary 真机核对改为显式 opt-in 集成测试：
+// TRADEWIND_REAL_CORE=1 才跑（默认 skip，绝不触真实数据目录）。
 func TestFallbackSHA256MatchesShippedBinary(t *testing.T) {
-	// 代码内置常量必须与预置内核一致；内核换版时此测试第一时间报警
+	if os.Getenv("TRADEWIND_REAL_CORE") != "1" {
+		t.Skip("set TRADEWIND_REAL_CORE=1 to verify against the installed core (opt-in integration)")
+	}
 	home, err := os.UserConfigDir()
 	if err != nil {
 		t.Skipf("no user config dir: %v", err)
