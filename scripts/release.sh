@@ -478,7 +478,9 @@ EOF
     # 单调递增；浅克隆/历史重写会让 rev-list --count 倒退）。404=首次发布无基线。
     APPCAST_FEED_URL="https://github.com/chaojimaimi/tradewind/releases/latest/download/appcast.xml"
     REMOTE_APPCAST="$REPO_ROOT/dist/.remote-appcast.xml"
-    APPCAST_HTTP="$(curl -sS -o "$REMOTE_APPCAST" -w '%{http_code}' "$APPCAST_FEED_URL" 2>/dev/null || true)"
+    # WHY -L：SUFeedURL 是 releases/latest/download/appcast.xml，GitHub 先回 302
+    # 再指向实际资产——不跟随会把 302 当失败（m3f9 首次真跑暴露）。
+    APPCAST_HTTP="$(curl -sSL -o "$REMOTE_APPCAST" -w '%{http_code}' "$APPCAST_FEED_URL" 2>/dev/null || true)"
     case "$APPCAST_HTTP" in
       200)
         REMOTE_BUILD="$(grep -o '<sparkle:version>[0-9][0-9]*</sparkle:version>' "$REMOTE_APPCAST" | head -1 | grep -o '[0-9][0-9]*' || true)"

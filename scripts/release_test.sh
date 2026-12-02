@@ -786,6 +786,8 @@ pass "E5: sidecar/bin 不匹配 → 打包前拒绝"
 S10="$(mktemp -d "$TMP/sandbox.XXXXXX")"
 make_sandbox "$S10"
 printf 'TESTEDPUBKEY\n' > "$S10/pub.txt"
+# m3f9 首次真跑暴露：latest/download 是 302，curl 必须 -L 跟随（静态锁防回退）。
+grep -q 'curl -sSL' "$SCRIPT" || fail "E4: remote appcast curl must follow redirects (-L)"
 if CURL_STUB_HTTP=200 CURL_STUB_BODY='<sparkle:version>43</sparkle:version>' \
     run_upload "$S10" sparkle > "$S10/out" 2>&1; then
   fail "E4: local build 42 must be rejected against published 43"
