@@ -163,7 +163,7 @@ func verifyEnhanceCandidate(ctx context.Context, home paths.Home, progress io.Wr
 		return err
 	}
 	if err := checkCandidateBytes(home, candidate); err != nil {
-		return fmt.Errorf("app: enhance 语义校验未通过（mihomo -t），槽已回滚: %w", err)
+		return fmt.Errorf("app: enhance 语义校验未通过（mihomo -t）: %w", err)
 	}
 	return nil
 }
@@ -323,8 +323,7 @@ func EnhanceSet(ctx context.Context, home paths.Home, slot, uid string, content 
 	// 校验对象=目标 uid 的订阅+增强层（code-reviewer P2-2：--uid 指向非当前订阅时
 	// 验 current 会漏验刚写入的槽，且可能被 current 的坏层误拦回滚）
 	if err := verifyEnhanceCandidate(ctx, home, progress, resolvedUID); err != nil {
-		restoreSlot(path, old, hasOld) // 校验失败：本次编排回滚槽文件旧内容
-		return err
+		return rollbackEnhanceSlot(path, old, hasOld, err) // 校验失败：回滚槽旧内容，回滚失败如实上报
 	}
 	return reloadAfterEnhance(ctx, home, progress, slot, "updated")
 }
@@ -347,8 +346,7 @@ func EnhanceClear(ctx context.Context, home paths.Home, slot, uid string, progre
 	}
 	fmt.Fprintf(progress, "enhance %s cleared; validating with mihomo -t...\n", slot)
 	if err := verifyEnhanceCandidate(ctx, home, progress, resolvedUID); err != nil {
-		restoreSlot(path, old, hasOld)
-		return err
+		return rollbackEnhanceSlot(path, old, hasOld, err)
 	}
 	return reloadAfterEnhance(ctx, home, progress, slot, "cleared")
 }
@@ -380,12 +378,26 @@ func readSlotForRollback(path string) ([]byte, bool) {
 	return data, true
 }
 
-func restoreSlot(path string, old []byte, hasOld bool) {
+// restoreSlot 回滚槽文件；返回写盘错误。批⑫ B3：此前两处都吞错，而上层文案无条件
+// 宣称「槽已回滚」——回滚失败（磁盘满/权限）时坏槽留盘，下次合成把坏层嵌进
+// runtime.yaml，排查方向被误导。
+func restoreSlot(path string, old []byte, hasOld bool) error {
 	if !hasOld {
-		_ = os.Remove(path) // 原本不存在：删除本次写入
-		return
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
 	}
-	_ = store.WriteFileRaw(path, old)
+	return store.WriteFileRaw(path, old)
+}
+
+// rollbackEnhanceSlot 校验失败后的回滚收口：成功沿用「槽已回滚」，失败明确报
+// 「回滚写盘失败」并给出槽路径，不再声称已回滚。
+func rollbackEnhanceSlot(path string, old []byte, hasOld bool, cause error) error {
+	if rerr := restoreSlot(path, old, hasOld); rerr != nil {
+		return fmt.Errorf("app: enhance 语义校验未通过（mihomo -t）且回滚写盘失败（请手动检查 %s）: %v; rollback: %w", path, cause, rerr)
+	}
+	return fmt.Errorf("app: enhance 语义校验未通过（mihomo -t），槽已回滚: %w", cause)
 }
 
 // --- --json 契约（恒退出 0：stdout 仅最终一行；进度一律 stderr）---

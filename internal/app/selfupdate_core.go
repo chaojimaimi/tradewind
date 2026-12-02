@@ -103,6 +103,17 @@ func SelfUpdateCore(ctx context.Context, home paths.Home, env selfUpdateEnv) (st
 	// 收敛/还原再显式 Release（禁 defer——锁只在调用层加，防嵌套自旋，同 run.go）。
 	lock, err := acquireDaemonLock(home)
 	if err != nil {
+		if wasRunning {
+			return "", failAfterStop(env, callerExe, err)
+		}
+		return "", err
+	}
+	// 批⑫ B4：换盘段失败统一收口——内核已停时 best-effort 拉回（旧文件已恢复），
+	// 错误里明确告知内核已停；未运行分支维持原错误。
+	abort := func(err error) (string, error) {
+		if wasRunning {
+			return "", failAfterStop(env, callerExe, err)
+		}
 		return "", err
 	}
 	prev, prevSidecar := home.Bin()+".prev", home.Sidecar()+".prev.sha256"
@@ -110,34 +121,34 @@ func SelfUpdateCore(ctx context.Context, home paths.Home, env selfUpdateEnv) (st
 	if _, err := os.Stat(home.Bin()); err == nil {
 		if err := os.Rename(home.Bin(), prev); err != nil {
 			lock.Release()
-			return "", fmt.Errorf("app: keep prev core: %w", err)
+			return abort(fmt.Errorf("app: keep prev core: %w", err))
 		}
 		if err := os.Rename(home.Sidecar(), prevSidecar); err != nil {
 			_ = os.Rename(prev, home.Bin()) // 收敛半途态
 			lock.Release()
-			return "", fmt.Errorf("app: keep prev sidecar: %w", err)
+			return abort(fmt.Errorf("app: keep prev sidecar: %w", err))
 		}
 		hasPrev = true
 	} else if !errors.Is(err, os.ErrNotExist) {
 		lock.Release()
-		return "", err
+		return abort(err)
 	}
 	if err := replaceBinary(candidate, home.Bin()); err != nil {
 		restorePrevCore(home, hasPrev, prev, prevSidecar)
 		lock.Release()
-		return "", err
+		return abort(err)
 	}
 	// 重写 mihomo.sha256 sidecar（F6 格式 <hex>  <绝对路径>，crypto/sha256 本地算）
 	sum, err := sha256SumFile(home.Bin())
 	if err != nil {
 		restorePrevCore(home, hasPrev, prev, prevSidecar)
 		lock.Release()
-		return "", err
+		return abort(err)
 	}
 	if err := store.WriteFileRaw(home.Sidecar(), []byte(fmt.Sprintf("%s  %s\n", sum, home.Bin()))); err != nil {
 		restorePrevCore(home, hasPrev, prev, prevSidecar)
 		lock.Release()
-		return "", err
+		return abort(err)
 	}
 	lock.Release()
 	// 步 5（未运行分支）：换盘 + sidecar 即可，无回滚触发点（评审 P3）

@@ -193,12 +193,18 @@ func SelfUpdate(ctx context.Context, home paths.Home, env selfUpdateEnv) (string
 	// 的失败语义一致，无锁硬闯会击穿与本锁的互斥。
 	lock, err := acquireDaemonLock(home)
 	if err != nil {
+		if wasRunning {
+			return "", failAfterStop(env, targets[0], err)
+		}
 		return "", err
 	}
 	for _, target := range targets {
 		fmt.Fprintf(env.progress, "replacing %s ...\n", target)
 		if err := replaceBinary(payload, target); err != nil {
 			lock.Release()
+			if wasRunning {
+				return "", failAfterStop(env, targets[0], err)
+			}
 			return "", err
 		}
 	}
@@ -344,6 +350,19 @@ func bringCoreBack(env selfUpdateEnv, exe string) error {
 	}
 	fmt.Fprintf(env.progress, "core restarting via detached `tradewind start` (%s)...\n", exe)
 	return env.spawnStart(exe)
+}
+
+// failAfterStop 是「内核已停、换盘段失败」的统一收口（批⑫ B4）：best-effort 拉回
+// 内核（换盘失败路径都已恢复旧文件），错误文案明确告知内核已停并给出恢复命令。
+// WHY：用户发起 self-update 时内核已被优雅停机；若失败只描述文件操作，用户看到
+// 网络中断却不知道该执行 tradewind start。拉回失败只降级为警告（原错误仍返回）。
+func failAfterStop(env selfUpdateEnv, exe string, cause error) error {
+	if err := bringCoreBack(env, exe); err != nil {
+		fmt.Fprintf(env.progress, "warning: core restart after the aborted update failed: %v\n", err)
+		return fmt.Errorf("%w; 内核已停止且自动拉回失败，请执行 tradewind start", cause)
+	}
+	fmt.Fprintln(env.progress, "core restarted with the previous binary")
+	return fmt.Errorf("%w; 内核已停止，已尝试自动拉回，如未恢复请执行 tradewind start", cause)
 }
 
 // downloadAssetToFile 按资产名定位并经 octet-stream 通道下载到 dest（0600 落盘）。

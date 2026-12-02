@@ -197,9 +197,15 @@ func (s *Server) adoptOrphans() error {
 	return nil
 }
 
-// writeCorePID 写 root core pid 记录（孤儿收编判据；root-owned 目录内 0644）。
+// writeCorePID 写 root core pid 记录（孤儿收编判据；root-owned 目录内 0600）。
 // 由 core.Config.OnSpawned 在每次内核子进程启动成功后回调（含 Monitor 自愈的
 // respawn——那条路径不经过 spawnCore，F20）。
+// 批⑫ B5：改 tmp+rename 原子写并留痕——此前整体 `_ = os.WriteFile` 吞错，写失败
+// 或被 kill -9 留下半截文件时，服务重启的 adoptOrphans 既不收编活内核也不按快照
+// 重拉（root mihomo 无人托管、零日志线索）。
 func (s *Server) writeCorePID(pid int) {
-	_ = os.WriteFile(s.cfg.PIDPath, []byte(strconv.Itoa(pid)+"\n"), 0o644)
+	data := []byte(strconv.Itoa(pid) + "\n")
+	if err := writeAtomic(s.cfg.PIDPath+".tmp", s.cfg.PIDPath, data); err != nil {
+		svcErrf("service: write core pid %d: %v (orphan adoption after restart may fail)", pid, err)
+	}
 }

@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/chaojimaimi/tradewind/internal/paths"
 	"github.com/chaojimaimi/tradewind/internal/store"
@@ -154,12 +155,16 @@ func applySysProxyRunner(home paths.Home, port int, runner sysproxy.Runner, form
 		// 都不再收敛
 		if restoreErr := sysproxy.Restore(runner, backups, form); restoreErr != nil {
 			// Restore 也失败：保持 applied=true（备份仍在盘上，残留可判定可收敛）
-			// ——watcher 下一 tick 按劫持恢复收敛，下次启动 cleanupResidues 兜底
-			_ = store.SaveState(home, st) // 残留态显式落盘（applied=true）
+			// ——watcher 下一 tick 按劫持恢复收敛，下次启动 cleanupResidues 兜底。
+			// st 在 Apply 前已落盘（:140），此处无需重写（批⑫ B8：原写为死代码）。
 			return nil, fmt.Errorf("app: apply sysproxy: %w; 回滚还原也失败，系统代理可能残留半应用态（备份已保留，代理守护或下次启动会自动收敛）: %w", applyErr, restoreErr)
 		}
 		st.SysProxy.Applied = false
-		_ = store.SaveState(home, st)
+		// 批⑫ B8：失败不再吞——state 残留 applied=true 会让下次启动按备份再还原一次，
+		// 覆盖用户手工改动；至少留下可观察的警告。
+		if err := store.SaveState(home, st); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: persist sysproxy off state: %v\n", err)
+		}
 		return nil, fmt.Errorf("app: apply sysproxy: %w (networksetup 需要管理员权限)", applyErr)
 	}
 	return backups, nil
