@@ -87,6 +87,59 @@ import Testing
         return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    // MARK: 最低系统版本三处一致性（批⑫ E9）
+
+    /// Package.swift `.macOS(.vNN)`、gen-info-plist 产物 `LSMinimumSystemVersion`、
+    /// release.sh appcast `sparkle:minimumSystemVersion` 必须同值——抬版本时漏改任一
+    /// 处，Sparkle 会把更新推给不兼容系统（装后打不开）或应用直接无法启动。
+    @Test func minimumSystemVersionConsistentAcrossArtifacts() throws {
+        let menubar = Self.repoRoot.appendingPathComponent("apps/menubar")
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory
+            .appendingPathComponent("tw-min-macos-\(UUID().uuidString)")
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+        let plist = work.appendingPathComponent("Info.plist")
+        let gen = try Self.runCommand(menubar.appendingPathComponent("gen-info-plist.sh"),
+                                      ["--out", plist.path,
+                                       "--version", "v9.9.9-test",
+                                       "--build", "42",
+                                       "--pub-key", "TEST-EDDSA-PUBKEY"])
+        #expect(gen.status == 0, "gen-info-plist.sh failed: \(gen.stderr)\(gen.stdout)")
+        let plistMin = try Self.extractRaw("LSMinimumSystemVersion", from: plist)
+
+        let package = try String(contentsOf: menubar.appendingPathComponent("Package.swift"),
+                                 encoding: .utf8)
+        let packageMin = try #require(Self.macOSPlatformVersion(from: package),
+                                      "Package.swift must declare .macOS(.vNN)")
+        let releaseSh = try String(contentsOf: Self.repoRoot.appendingPathComponent("scripts/release.sh"),
+                                   encoding: .utf8)
+        let appcastMin = try #require(Self.appcastMinimumSystemVersion(from: releaseSh),
+                                      "release.sh must declare sparkle:minimumSystemVersion")
+        #expect(plistMin == packageMin,
+                "plist LSMinimumSystemVersion \(plistMin) != Package.swift \(packageMin)")
+        #expect(plistMin == appcastMin,
+                "plist \(plistMin) != appcast \(appcastMin)")
+    }
+
+    /// `.macOS(.v13)` → "13.0"。
+    private static func macOSPlatformVersion(from source: String) -> String? {
+        let pattern = #"\.macOS\(\.v([0-9]+)\)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: source, range: NSRange(source.startIndex..., in: source)),
+              let range = Range(match.range(at: 1), in: source) else { return nil }
+        return "\(source[range]).0"
+    }
+
+    /// appcast heredoc 的 `<sparkle:minimumSystemVersion>X</sparkle:minimumSystemVersion>`。
+    private static func appcastMinimumSystemVersion(from source: String) -> String? {
+        let pattern = #"<sparkle:minimumSystemVersion>([0-9]+\.[0-9]+)</sparkle:minimumSystemVersion>"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: source, range: NSRange(source.startIndex..., in: source)),
+              let range = Range(match.range(at: 1), in: source) else { return nil }
+        return String(source[range])
+    }
+
     // MARK: UpdateService 装配（startsUpdater=false：不触网、不启动自动检查，F11）
 
     @MainActor

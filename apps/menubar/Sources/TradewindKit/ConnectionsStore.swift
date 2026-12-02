@@ -17,7 +17,7 @@ extension URLSessionWebSocketTask: ConnectionsSocket {}
 
 /// 单连接元数据：字段全缺省容忍（decodeIfPresent ?? ""）——mihomo 直连 IP 时
 /// host/sniffHost 常为空串或缺键，解码健壮性优先（c4 fixture 为唯一形态锚点）。
-struct ConnectionMetadata: Decodable, Equatable {
+struct ConnectionMetadata: Decodable, Equatable, Sendable {
     let network: String
     let type: String
     let sourceIP: String
@@ -61,7 +61,7 @@ struct ConnectionMetadata: Decodable, Equatable {
 
 /// 单连接（mihomo 全量快照条目；chains 原样保留——展示取首位的映射在
 /// ConnectionsRowLogic，模型不掺展示语义）。
-struct Connection: Decodable, Equatable, Identifiable {
+struct Connection: Decodable, Equatable, Identifiable, Sendable {
     let id: String
     let metadata: ConnectionMetadata
     let upload: Double
@@ -107,14 +107,16 @@ struct Connection: Decodable, Equatable, Identifiable {
 
     /// ISO8601 容错解析：mihomo 实际输出带毫秒+时区偏移，c4 fixture 为整秒 Z 形态
     /// ——两种 formatter 依序尝试，均失败返回 nil（排序沉底、时间列显示 "—"）。
-    /// WHY 静态共享：formatter 构造昂贵，逐连接逐秒新建不可接受；store 为
-    /// MainActor 串行访问，无竞争。
-    private static let fractionalFormatter: ISO8601DateFormatter = {
+    /// WHY 静态共享：formatter 构造昂贵，逐连接逐秒新建不可接受。
+    /// 批⑫ D1：解码下沉 Task.detached 后 formatter 不再只在主 actor 使用——
+    /// receiveLoop 单流串行调用（一帧一次），标注 nonisolated(unsafe) 表明由该串行性
+    /// 保证无并发访问（非 Sendable 类型无法用静态存储的标准隔离表达）。
+    nonisolated(unsafe) private static let fractionalFormatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return formatter
     }()
-    private static let plainFormatter = ISO8601DateFormatter()
+    nonisolated(unsafe) private static let plainFormatter = ISO8601DateFormatter()
 
     static func parseStart(_ raw: String) -> Date? {
         fractionalFormatter.date(from: raw) ?? plainFormatter.date(from: raw)
@@ -123,7 +125,7 @@ struct Connection: Decodable, Equatable, Identifiable {
 
 /// /connections WS 帧整体。connections=null = 当前零连接（全量快照无差量语义，
 /// 消费方必须整表替换，绝不保留上一秒的陈旧行）。
-struct ConnectionsSnapshot: Decodable, Equatable {
+struct ConnectionsSnapshot: Decodable, Equatable, Sendable {
     let downloadTotal: Double
     let uploadTotal: Double
     let connections: [Connection]?
@@ -208,8 +210,16 @@ final class ConnectionsStore: ObservableObject {
 
     private static func bridgeProvider(_ bridge: CoreBridge?) -> GatewayProvider {
         guard let bridge else { return { nil } }
+        // 批⑫ D6：成功解析的 panelURL 缓存 5 分钟——每次重连都 spawn 一个
+        // `panel --url` CLI 子进程纯浪费；网关端口变更最多 5 分钟后自愈（期间
+        // 连不上走既有退避重试）。闭包经 connect 路径在 MainActor 串行调用。
+        var cached: (url: String, at: Date)?
         return {
-            guard let url = try? await bridge.panelURL() else { return nil }
+            if let cached, Date().timeIntervalSince(cached.at) < 300 {
+                return GatewayClient(panelURL: cached.url)
+            }
+            guard let url = try? await bridge.panelURL(), !url.isEmpty else { return nil }
+            cached = (url, Date())
             return GatewayClient(panelURL: url)
         }
     }
@@ -343,7 +353,7 @@ final class ConnectionsStore: ObservableObject {
         while !Task.isCancelled {
             do {
                 let message = try await socket.receive()
-                handle(message: message)
+                await handle(message: message)
             } catch {
                 if !Task.isCancelled {
                     socketDidFail()
@@ -355,27 +365,40 @@ final class ConnectionsStore: ObservableObject {
 
     /// 处理一条 WS 消息：全量快照解码入库；非 JSON/解码失败帧忽略（保持连接继续收，
     /// TrafficStore.handle 同款容错）。
-    func handle(message: URLSessionWebSocketTask.Message) {
+    /// 批⑫ D1：JSON 解码 + 排序下沉 Task.detached（此前 500 条 ~33ms/秒、2000 条
+    /// ~133ms/秒停在主线程）；receiveLoop 单流串行，detached 任务逐帧 await。
+    func handle(message: URLSessionWebSocketTask.Message) async {
         lastFrameAt = now() // 批⑪ c8：任何一帧到达即刷新看门狗基准（收到帧=传输层活着）
-        guard case let .string(text) = message,
-              let payload = try? JSONDecoder().decode(ConnectionsSnapshot.self, from: Data(text.utf8))
-        else { return }
+        guard case let .string(text) = message else { return }
+        let decoded = await Task.detached { () -> [Connection]? in
+            guard let payload = try? JSONDecoder().decode(ConnectionsSnapshot.self, from: Data(text.utf8)) else {
+                return nil
+            }
+            return Self.sorted(payload.connections ?? [])
+        }.value
+        guard let sorted = decoded else { return }
         connected = true
         backoff = 1 // 批⑪ c5：成功解码后才算健康（口径与 TrafficStore 统一）
-        ingest(payload)
+        ingest(sorted: sorted)
     }
 
-    /// 快照入库（接收循环与单测共用）：start desc 排序 + 500 上限；
-    /// connections=null 整表清空（全量快照语义）。500 为展示约束——
-    /// activeCount 保留截断前原始计数（统计卡语义=真实活跃数，审查 P3-2）。
+    /// 快照入库（兼容入口，单测直调）：排序后委托 ingest(sorted:)。
     func ingest(_ snapshot: ConnectionsSnapshot) {
-        let sorted = Self.sorted(snapshot.connections ?? [])
-        activeCount = sorted.count
-        connections = Array(sorted.prefix(Self.maxConnections))
+        ingest(sorted: Self.sorted(snapshot.connections ?? []))
+    }
+
+    /// 已排序快照入库：start desc + 500 上限；connections=null 整表清空（全量快照
+    /// 语义）。500 为展示约束——activeCount 保留截断前原始计数（统计卡语义=真实
+    /// 活跃数，审查 P3-2）。批⑫ D1：相等短路（>500 时截断后序列稳定，避免每秒赋值）。
+    func ingest(sorted: [Connection]) {
+        let shown = Array(sorted.prefix(Self.maxConnections))
+        if activeCount != sorted.count { activeCount = sorted.count }
+        if shown != connections { connections = shown }
     }
 
     /// start 降序（最新在前，demo 表时间列语义）；解析失败沉底（distantPast）。
-    static func sorted(_ items: [Connection]) -> [Connection] {
+    /// nonisolated：在 Task.detached 解码路径调用（不触碰 actor 状态）。
+    nonisolated static func sorted(_ items: [Connection]) -> [Connection] {
         items.sorted { ($0.startDate ?? .distantPast) > ($1.startDate ?? .distantPast) }
     }
 

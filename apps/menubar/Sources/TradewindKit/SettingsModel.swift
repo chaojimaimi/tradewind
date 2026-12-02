@@ -147,13 +147,18 @@ final class SettingsModel: ObservableObject {
             showToast("设置读取失败")
         }
         // 自启态失败：开关保持 off；误导面小（真实态以 launchctl 为准）
-        autostartOn = (try? await bridge.autostartStatusJSON())?.enabled ?? false
+        // 批⑫ D2：后三个读互不依赖 → async let 并发（此前串行，慢 CLI 下窗口初始值
+        // 最长 4×10s 才齐）；settings 主读仍在前（loadFailed 语义不变）。
+        async let autostartRead = bridge.autostartStatusJSON()
+        async let listRead = bridge.listJSON()
+        async let statusRead = bridge.status()
+        autostartOn = (try? await autostartRead)?.enabled ?? false
         // 间隔档失败：保持默认档显示（下次打开重拉；interval 是订阅页 c3 亦用的字段）
-        if let entries = try? await bridge.listJSON() {
+        if let entries = try? await listRead {
             intervalMode = GeneralPaneLogic.intervalMode(in: entries)
         }
         // 关于页信息失败：留空显示 "—"（status 探测失败非设置窗口的职责面）
-        if let report = try? await bridge.status() {
+        if let report = try? await statusRead {
             coreVersion = report.core.version.isEmpty ? nil : report.core.version
             currentProfileName = report.profile.name.isEmpty ? nil : report.profile.name
             updates = report.updates // 批⑧：更新中心数据源同步（nil=从未检查过，如实覆盖）

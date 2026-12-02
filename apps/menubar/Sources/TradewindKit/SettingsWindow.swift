@@ -150,7 +150,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         // ⑥ 三路数据刷新
         Task { await model.load() }
         Task { await subsModel.load() } // c3 订阅页数据（list --json）
-        Task { await connectionsStore.start() } // c4 连接页 WS（关闭窗口时 stop，§11.2-3）
+        // 批⑫ D1：删窗口级 connectionsStore.start()——连接页 onAppear/onDisappear 负责
+        // 页签级启停；窗口 orderOut 的 stop 兜底保留（:173）。此前停在任意设置页都
+        // 常驻收流并在主线程每秒解码全量快照。
         guardModel.startPolling() // 批④守护 toast：窗口打开期轮询，关闭即停（窗口层兜底）
     }
 

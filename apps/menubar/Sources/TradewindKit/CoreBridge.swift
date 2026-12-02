@@ -185,17 +185,21 @@ struct CommandLineRunner: CommandLineRunning {
     /// 先落盘后 reload，消费方不得按普通失败回退乐观回显），抛点统一移到读循环
     /// join 之后（资源确定性收尾）。
     private func awaitExitOrEscalate(_ process: Process, timeout: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning && Date() < deadline {
-            usleep(20_000)
+        // 批⑫ D4：terminationHandler + 信号量替代 20ms/5ms 忙等——每次 CLI 调用的
+        // 完成检测不再最多推迟 20ms；长任务（delay 300s ≈15k 次、self-update 180s
+        // ≈9k 次唤醒）不再持续阻止后台线程进入低功耗空闲。
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+        guard process.isRunning else {
+            process.waitUntilExit() // 已退出：直接收割（handler 可能同步触发过）
+            return false
         }
-        guard process.isRunning else { return false }
+        guard exited.wait(timeout: .now() + timeout) == .timedOut else {
+            process.waitUntilExit()
+            return false
+        }
         process.terminate() // SIGTERM
-        let graceDeadline = Date().addingTimeInterval(gracePeriod)
-        while process.isRunning && Date() < graceDeadline {
-            usleep(5_000)
-        }
-        if process.isRunning {
+        if process.isRunning, exited.wait(timeout: .now() + gracePeriod) == .timedOut {
             // SIGTERM 无效时强杀；进程恰在判定与调用之间退出则 kill 返回 -1，无害
             kill(process.processIdentifier, SIGKILL)
         }

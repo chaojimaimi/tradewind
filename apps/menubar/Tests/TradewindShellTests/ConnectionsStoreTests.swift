@@ -235,16 +235,16 @@ import Testing
 
     // MARK: WS 消息处理
 
-    @Test func handleIgnoresMalformedFramesAndIngestsValid() throws {
+    @Test func handleIgnoresMalformedFramesAndIngestsValid() async throws {
         let store = ConnectionsStore(bridge: nil)
-        store.handle(message: .string("not json"))
+        await store.handle(message: .string("not json"))
         #expect(!store.connected) // 非 JSON 帧忽略且不置建流标记
-        store.handle(message: .data(Data("{}".utf8))) // data 帧忽略（mihomo 恒 text，防御面）
+        await store.handle(message: .data(Data("{}".utf8))) // data 帧忽略（mihomo 恒 text，防御面）
         #expect(!store.connected)
-        store.handle(message: .string(#"{"downloadTotal":1,"uploadTotal":2}"#))
+        await store.handle(message: .string(#"{"downloadTotal":1,"uploadTotal":2}"#))
         #expect(store.connected) // 合法快照（缺 connections 键）→ 建流标记
         #expect(store.connections.isEmpty)
-        store.handle(message: .string(fixtureJSON))
+        await store.handle(message: .string(fixtureJSON))
         #expect(store.connections.count == 1)
         #expect(store.connections.first?.id == "abc")
     }
@@ -338,10 +338,10 @@ private final class CallCounter: @unchecked Sendable {
         await store.start()
         _ = await waitUntil { store.backoff == 2 } // 首败已发生（毫秒级）
         #expect(store.backoff == 2)
-        store.handle(message: .string("not json"))
+        await store.handle(message: .string("not json"))
         #expect(store.backoff == 2) // 非 JSON 帧：不重置
         #expect(!store.connected)   // 也不置建流标记
-        store.handle(message: .string(#"{"downloadTotal":1,"uploadTotal":2}"#)) // 最小合法快照帧
+        await store.handle(message: .string(#"{"downloadTotal":1,"uploadTotal":2}"#)) // 最小合法快照帧
         #expect(store.backoff == 1) // 有效帧成功解码 → 归 1
         #expect(store.connected)
         store.stop()

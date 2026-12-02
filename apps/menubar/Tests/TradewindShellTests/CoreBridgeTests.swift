@@ -297,13 +297,16 @@ final class FakeRunner: CommandLineRunning, @unchecked Sendable {
         // terminate() 后无界 waitUntilExit=壳永久挂起）。elapsed 下界=超时+宽限窗。
         // trap 的 SIG_IGN 跨 execve 保留 + exec：SIGKILL 直接落在 sleep 本体上，
         // 不孤儿化 sh 的子进程（code-reviewer P3-2：孤儿继承管道写端会让读队列滞留）
-        let runner = try makeRunner(script: "trap '' TERM\nexec sleep 300", grace: 0.05)
+        // 批⑫ D4：宽限窗放大到 0.2s——信号量等待精确到 grace，0.05 窗的 0.35 下界
+        // 在并行负载下会贴边抖动（实测偶发 0.315 假红）；0.5 下界能明确区分「等满
+        // 宽限」与「立即 SIGKILL」（后者 elapsed ≈ 0.3）。
+        let runner = try makeRunner(script: "trap '' TERM\nexec sleep 300", grace: 0.2)
         let started = Date()
         await #expect(throws: CoreBridgeError.timedOut(command: "x")) {
             try await runner.runWithTimeout(["x"], timeout: 0.3, tolerate: [])
         }
         let elapsed = Date().timeIntervalSince(started)
-        #expect(elapsed >= 0.35)
+        #expect(elapsed >= 0.5)
         #expect(elapsed < 5)
     }
 

@@ -204,6 +204,11 @@ private let checkLineFull = #"{"checked_at":1700000100,"cli":{"current":"0.5.0-m
         ["status", "--json"],
     ]
 
+    /// 批⑫ D2：load 的后三读并发后调用序不再确定——按内容排序做集合语义比较。
+    private static func loadCallsUnordered(_ calls: [[String]]) -> [[String]] {
+        calls.sorted { $0.joined(separator: " ") < $1.joined(separator: " ") }
+    }
+
     @Test func checkUpdatesSuccessPlacesUpdatesAndClearsBusy() async throws {
         let fake = UpdateCenterRunner(statusLine: statusPlainLine, checkLine: checkLineFull)
         let model = await loadedModel(fake)
@@ -213,7 +218,10 @@ private let checkLineFull = #"{"checked_at":1700000100,"cli":{"current":"0.5.0-m
         #expect(model.updates?.panel?.available == true)
         #expect(model.checkBusy == false && model.updateBusy == nil) // 完成后无 busy
         #expect(model.toast == "检查完成")
-        #expect(fake.calls == Self.loadCalls + [["update", "check", "--json"]])
+        let calls = fake.calls
+        #expect(calls.count == Self.loadCalls.count + 1)
+        #expect(Self.loadCallsUnordered(Array(calls.prefix(Self.loadCalls.count))) == Self.loadCallsUnordered(Self.loadCalls))
+        #expect(calls.last == ["update", "check", "--json"])
         #expect(fake.timeouts == [120])
     }
 
@@ -234,9 +242,11 @@ private let checkLineFull = #"{"checked_at":1700000100,"cli":{"current":"0.5.0-m
         await model.updateComponent(.panel)
         #expect(model.toast == "网页面板升级完成")
         #expect(model.updateBusy == nil) // 升级完成清 busy
-        #expect(fake.calls == Self.loadCalls
-            + [["self-update", "--panel", "--json"]]
-            + Self.loadCalls) // 完成后再 refresh（updates 节重同步）
+        let calls = fake.calls
+        #expect(calls.count == Self.loadCalls.count * 2 + 1)
+        #expect(Self.loadCallsUnordered(Array(calls.prefix(Self.loadCalls.count))) == Self.loadCallsUnordered(Self.loadCalls))
+        #expect(calls[Self.loadCalls.count] == ["self-update", "--panel", "--json"])
+        #expect(Self.loadCallsUnordered(Array(calls.suffix(Self.loadCalls.count))) == Self.loadCallsUnordered(Self.loadCalls)) // 完成后再 refresh（updates 节重同步）
         #expect(fake.timeouts == [180])
     }
 
@@ -248,7 +258,10 @@ private let checkLineFull = #"{"checked_at":1700000100,"cli":{"current":"0.5.0-m
         await model.updateComponent(.core)
         #expect(model.toast == "代理内核升级失败：下载校验失败：digest 不匹配") // CLI 文案透传
         #expect(model.updateBusy == nil) // 失败也清 busy（不卡死 UI）
-        #expect(fake.calls == Self.loadCalls + [["self-update", "--core", "--json"]]) // 失败不 refresh
+        let calls = fake.calls
+        #expect(calls.count == Self.loadCalls.count + 1)
+        #expect(Self.loadCallsUnordered(Array(calls.prefix(Self.loadCalls.count))) == Self.loadCallsUnordered(Self.loadCalls))
+        #expect(calls.last == ["self-update", "--core", "--json"]) // 失败不 refresh
     }
 
     @Test func busyGateBlocksCheckAndUpdateReentry() async throws {
