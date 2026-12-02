@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -31,16 +32,18 @@ import (
 const tunElevateTimeout = 120 * time.Second
 
 // TunInstall 编排 `tradewind tun install`（幂等）：已装且 helper 与 root 内核副本
-// 均与当前一致 → no-op；否则生成脚本 → 提权执行 → 安装验证。本函数在测试中永远
-// 经桩 elevate，绝不真实提权。
+// 均与当前一致 → no-op；否则生成脚本 → 提权执行 → 安装验证。root（sudo）运行直接
+// 拒绝（批⑬ C1 守卫——DATA_UID=0 的安装必然失败）。本函数在测试中永远经桩
+// elevate，绝不真实提权。
 func TunInstall(home paths.Home) error {
 	return tunInstallWith(home, productionTunEnv(home), false)
 }
 
 // TunReinstall 编排 `tradewind tun reinstall`（R4 陈旧修复）：强制重拷 helper + 内核
 // root 副本 + helper install + bootstrap（重装前服务 stop 收敛 root core，失败仅
-// 警告——bootout/bootstrap 由 helper install 幂等处理）。TUN 开启期间，安装验证
-// 通过后把会话重收敛回来（见 tunReconvergeTunSession）。
+// 警告——bootout/bootstrap 由 helper install 幂等处理）。root（sudo）运行直接拒绝
+// （批⑬ C1 守卫）。TUN 开启期间，安装验证通过后把会话重收敛回来（见
+// tunReconvergeTunSession）。
 func TunReinstall(home paths.Home) error {
 	return tunInstallWith(home, productionTunEnv(home), true)
 }
@@ -53,7 +56,20 @@ func TunUninstall(home paths.Home) error {
 	return tunUninstallWith(home, productionTunEnv(home))
 }
 
+// tunRunningAsRoot CLI 进程是否以 root 运行（批⑬ C1 的包级 var 测试缝，D4：守卫
+// 判据是 CLI 自身 uid、与服务状态无关，故不像编排缝隙放 tunEnv；同包先例
+// processCommand/runOsaScript）。判据用 Getuid() 与安装脚本 dataUID 的表达式同源
+// （D6）——sudo 下两者皆 0，守卫拦的正是「uid 0 生成 DATA_UID=0」这条链。
+var tunRunningAsRoot = func() bool { return os.Getuid() == 0 }
+
 func tunInstallWith(home paths.Home, env tunEnv, force bool) error {
+	// 批⑬ C1 root 守卫（先于 no-op 判定与 pre-stop——不触任何缝隙）：sudo 下
+	// uid=0 直通脚本生成 DATA_UID=0，helper install 必然 usage 失败，且 root CLI
+	// 连 broker 被 peer-uid 白名单拒（2026-12-02 真机事故起源）。
+	if tunRunningAsRoot() {
+		return errors.New("app: 特权服务安装须以普通用户运行（sudo 下会以 uid 0 生成安装脚本，" +
+			"helper install 必然 usage 失败）；请直接运行该命令，CLI 会经 osascript 弹窗自提权")
+	}
 	if !force && env.serviceAnchorExists() && env.helperMatchesCurrent() && env.coreMatchesCurrent(home) {
 		fmt.Println("tun: service already installed and up to date; nothing to do")
 		return nil
@@ -115,6 +131,15 @@ func tunInstallWith(home paths.Home, env tunEnv, force bool) error {
 // ——TUN 开启期间重装后会话就此断掉。settings 说 TUN 开 → 复用既有缝隙
 // stopStart → spawnStart → waitServiceCore 把会话拉回来（不写 settings、不碰
 // sysproxy）；未开启 → 无动作。任一步失败 → 报错并给出恢复指引。
+//
+// 批⑬ C2：stopStart 失败不再立即放弃。2026-12-02 真机事故里旧 start（pid 53971）
+// 被 SIGTERM 后 20s 窗口超时报错，实际数秒后自行退出、单独 `tun on` 即恢复——
+// 超时 ≠ 存活，指引 `tun off && tun on` 过重多绕一步。现改为复检（D2：不嗅探
+// 错误类型，超时/拒杀/损坏 pidfile 走同一「读 pidfile → 垂死窗口轮询 → 判定」）：
+// 已退则留痕继续收敛，仍阻塞才报错。窗口复用 tunDyingWindow（D5）；判据用 pid
+// 存活而非 tunDyingWait 的「pidfile 消失」信号（D7：旧 start 被硬杀且 pidfile
+// 残留时后者会误判仍存活而放弃收敛）。不自动 fallback `tun on`（D1）：本函数已
+// 持 mutation lock，命令内嵌套调 `tun on` 编排会撞锁（F12）。
 func tunReconvergeTunSession(home paths.Home, env tunEnv) error {
 	settings, err := store.LoadSettings(home)
 	if err != nil {
@@ -129,9 +154,23 @@ func tunReconvergeTunSession(home paths.Home, env tunEnv) error {
 		return err
 	}
 	defer lock.Release()
-	const guidance = "请执行 `tradewind tun off && tradewind tun on` 恢复会话"
+	const guidance = "请执行 `tradewind tun on` 恢复会话"
 	if err := env.stopStart(home); err != nil {
-		return fmt.Errorf("app: 重装后重收敛 TUN 会话失败（停止旧 start）: %v；%s", err, guidance)
+		pid, blocking, readErr := oldStartStillBlocking(home, env)
+		switch {
+		case readErr != nil:
+			// 读错误 fail-safe：不因读失败盲继续，视同旧 start 仍持 flock
+			return fmt.Errorf("app: 重装后重收敛 TUN 会话失败（停止旧 start）: %v；pidfile 读取失败（%v），视同旧 start 仍在运行；%s", err, readErr, guidance)
+		case blocking:
+			return fmt.Errorf("app: 重装后重收敛 TUN 会话失败（停止旧 start）: %v；旧 start（pid %d，或 pid 已被复用）仍未退出；%s", err, pid, guidance)
+		}
+		// 留痕（自愈/收编路径必须留日志——静默继续会掩盖事故形态）：带上 stopStart
+		// 的原始失败原因（超时/拒杀/损坏 pidfile 是事后取证的唯一线索）。
+		if pid > 0 {
+			fmt.Printf("tun: old-start stop failed (%v); re-check: old start (pid %d) exited, continuing re-convergence\n", err, pid)
+		} else {
+			fmt.Printf("tun: old-start stop failed (%v); re-check: old start exited (pidfile missing or unparseable), continuing re-convergence\n", err)
+		}
 	}
 	if err := env.spawnStart(); err != nil {
 		return fmt.Errorf("app: 重装后重收敛 TUN 会话失败（拉起 start）: %v；%s", err, guidance)
@@ -141,6 +180,28 @@ func tunReconvergeTunSession(home paths.Home, env tunEnv) error {
 	}
 	fmt.Println("tun: TUN session re-converged after reinstall")
 	return nil
+}
+
+// oldStartStillBlocking 批⑬ C2 重收敛复检（只读）：读 pidfile → 可解析 pid →
+// env.waitPidExit 在 tunDyingWindow 内轮询其退出。返回 pid（pidfile 消失/不可解析
+// 为 0）、旧 start 是否仍阻塞、pidfile 读错误（非 ErrNotExist 的 IO 错误——
+// fail-safe 归阻塞臂，由调用方报出，不因读失败盲继续）。损坏 pidfile 视同无运行
+// 实例（与 StopW 同语义）；不删 pidfile、不发信号、不持第二把锁（F12）——stale
+// pidfile 由 spawnStart 的 LockPIDFile（死进程 flock 必已释放 + truncate 重写）
+// 自然收敛（D3）。
+func oldStartStillBlocking(home paths.Home, env tunEnv) (pid int, stillUp bool, readErr error) {
+	data, err := os.ReadFile(home.PIDFile())
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, true, err
+	}
+	pid, err = strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || pid <= 0 {
+		return 0, false, nil
+	}
+	return pid, !env.waitPidExit(pid, tunDyingWindow), nil
 }
 
 func tunUninstallWith(home paths.Home, env tunEnv) error {

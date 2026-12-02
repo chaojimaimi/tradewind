@@ -113,6 +113,7 @@ func newTunTestEnv(t *testing.T) (tunEnv, *fakeTunService, *int, *int, *fakeNetR
 			stopStarts++
 			return nil
 		},
+		waitPidExit: waitForExit,
 		spawnStart: func() error {
 			spawns++
 			return nil

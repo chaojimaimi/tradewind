@@ -49,6 +49,9 @@ type tunEnv struct {
 	elevate func(script string) error
 	// stopStart 杀旧 start（复用 stop 编排语义 20s/StopW）。
 	stopStart func(paths.Home) error
+	// waitPidExit 旧 start 退出轮询缝（批⑬ C2 重收敛复检）：pid 在窗口 d 内退出
+	// → true。生产=waitForExit（100ms 轮询 kill(pid,0)，只读不杀）。
+	waitPidExit func(pid int, d time.Duration) bool
 	// spawnStart detached spawn `start --no-sysproxy`。
 	spawnStart func() error
 	// waitServiceCore 单次服务就绪探针（status pid>0 + /version 双确认）。
@@ -75,6 +78,7 @@ func productionTunEnv(home paths.Home) tunEnv {
 		safeExecDirCandidates: tunSafeExecDirCandidates,
 		elevate:               runElevatedScript,
 		stopStart:             func(home paths.Home) error { return StopW(home, os.Stdout) },
+		waitPidExit:           waitForExit,
 		spawnStart:            spawnTunStartDetached,
 		waitServiceCore:       tunProbeServiceCore,
 		waitUserCore: func(home paths.Home, timeout time.Duration) bool {
