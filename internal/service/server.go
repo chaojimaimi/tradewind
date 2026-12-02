@@ -134,6 +134,9 @@ func (s *Server) Run(ctx context.Context) error {
 		return err
 	}
 	svcOutf("service: listening on %s (allowed_uids=%v)", s.cfg.SockPath, s.conf.AllowedUIDs)
+	// 批⑫ A1：锚目录日志 retention（清理过期 core.log.*、截断超限 service.log）。
+	// 独立 goroutine，失败只记日志，绝不影响服务存活。
+	go s.logCleanupLoop(ctx)
 	fatal := make(chan error, 1)
 	go s.acceptLoop(ln, fatal)
 	select {

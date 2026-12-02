@@ -61,3 +61,32 @@ func TestCleanupLogsNoLogsDir(t *testing.T) {
 		t.Fatalf("cleanupLogs(no dir): %v", err)
 	}
 }
+
+func TestCleanupLogsTruncatesLaunchdLogs(t *testing.T) {
+	// 批⑫ A2：launchd.out/err.log 无轮转——超过 5MB 截断；小的不动、不按 mtime 删。
+	home := paths.Home(t.TempDir())
+	if err := home.Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	logs := home.LogsDir()
+	big := filepath.Join(logs, "launchd.out.log")
+	if err := os.WriteFile(big, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(big, launchdLogMaxBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	small := filepath.Join(logs, "launchd.err.log")
+	if err := os.WriteFile(small, []byte("err line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanupLogs(home); err != nil {
+		t.Fatalf("cleanupLogs: %v", err)
+	}
+	if info, err := os.Stat(big); err != nil || info.Size() != 0 {
+		t.Fatalf("launchd.out.log should be truncated, size=%v err=%v", info, err)
+	}
+	if info, err := os.Stat(small); err != nil || info.Size() == 0 {
+		t.Fatalf("small launchd.err.log must be untouched, err=%v", err)
+	}
+}
