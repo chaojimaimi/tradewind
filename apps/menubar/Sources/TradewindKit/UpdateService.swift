@@ -17,6 +17,12 @@ final class UpdateService: ObservableObject {
     private let controller: SPUStandardUpdaterController
     /// UI 可观察态（updater 异步启动成功后翻 true；配置缺失/未启动恒 false）
     @Published private(set) var canCheckForUpdates = false
+    /// 壳自身新版本温和提醒态（批⑯ S1）：定时检查发现新版 → pending（菜单栏徽标）；
+    /// Sparkle 弹任何模态窗/用户聚焦/会话结束 → 撤下。private(set)：写入口只有 applyReminder。
+    @Published private(set) var appUpdate = AppUpdateReminder.State()
+    /// 温和提醒委托（批⑯ S1）。WHY 强持有：SPUStandardUpdaterController 对委托是弱引用
+    ///（F9，「you are responsible for keeping them alive」）；internal 供单测直驱委托回调。
+    let reminderDriver = GentleReminderDriver()
     private var observation: NSKeyValueObservation?
 
     /// WHY startsUpdater 参数：生产默认 true（启动 updater，Sparkle 默认每日自动检查）；
@@ -26,9 +32,14 @@ final class UpdateService: ObservableObject {
     /// 线程，统一 hop 主 actor。
     init(startsUpdater: Bool = true) {
         // Sparkle 2.9.1 Swift API：init(startingUpdater:updaterDelegate:userDriverDelegate:)
+        // 批⑯ S1：装配温和提醒委托（原 nil = Sparkle 日志里 "does not implement gentle
+        // reminders" 的装配形态）
         controller = SPUStandardUpdaterController(startingUpdater: startsUpdater,
                                                   updaterDelegate: nil,
-                                                  userDriverDelegate: nil)
+                                                  userDriverDelegate: reminderDriver)
+        reminderDriver.onEvent = { [weak self] event in
+            Task { @MainActor [weak self] in self?.applyReminder(event) }
+        }
         observation = controller.updater.observe(\.canCheckForUpdates, options: [.initial, .new]) {
             [weak self] updater, _ in
             let value = updater.canCheckForUpdates
@@ -36,6 +47,15 @@ final class UpdateService: ObservableObject {
                 self?.canCheckForUpdates = value
             }
         }
+    }
+
+    /// 提醒状态机唯一写入口（internal：单测不经 Sparkle 直接驱动）。
+    /// WHY 相等不发布：@Published 短路可省图标重绘（Sparkle 重复回调不触发无谓刷新）。
+    func applyReminder(_ event: AppUpdateReminder.Event) {
+        var next = appUpdate
+        next.apply(event)
+        guard next != appUpdate else { return }
+        appUpdate = next
     }
 
     /// 检查更新（弹 Sparkle 标准窗）；未就绪时 no-op（按钮同时由 canCheckForUpdates 禁用）。

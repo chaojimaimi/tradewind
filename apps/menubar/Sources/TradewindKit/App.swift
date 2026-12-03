@@ -102,6 +102,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func ensureUpdateService() {
         guard updateService == nil else { return }
         updateService = updateServiceBuilder()
+        // 批⑯ S1：壳自身更新提醒态（定时检查发现新版 → pending 翻转）驱动图标重绘
+        // （右上琥珀徽标挂/撤）。
+        updateService?.$appUpdate
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.refreshIcon() }
+            .store(in: &cancellables)
     }
     private var cancellables = Set<AnyCancellable>()
     /// 周期刷新（M2-plan §8：壳每次操作前探测；v0.4.6 起随 popover 开合变频）
@@ -244,25 +250,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showQuitMenu(_ sender: NSStatusBarButton) {
+        let menu = buildQuitMenu()
+        statusItem?.menu = menu
+        // WHY 借道 item.menu：NSStatusItem 弹出系统菜单需要 menu 归属；弹出后立即还原 nil
+        statusItem?.button?.performClick(sender)
+        DispatchQueue.main.async { [weak self] in self?.statusItem?.menu = nil }
+    }
+
+    /// 右键菜单构造（批⑯ S1 拆分：纯构造 internal 可单测，展示壳 showQuitMenu 调用）。
+    /// 菜单顺序：[有新版本 vX 可用…]（仅 pending）→ [组件更新可用…]（仅当有）→
+    /// separator（两类更新项任一存在时）→ 退出。
+    /// WHY 纯函数判定（UpdateMenuEntry.shouldShow / appUpdate.pending）：F11 可单测不触网；
+    /// 菜单每次右键重建、report 由 PanelModel 5s/30s 刷新，无陈旧窗口面。
+    func buildQuitMenu() -> NSMenu {
         let menu = NSMenu()
-        // 批⑧ §2.6：任一组件（CLI/内核/面板）可更新 → 顶部插「组件更新可用…」+
-        // separator；点击落 About 页组件更新区块。WHY 纯函数判定（UpdateMenuEntry
-        // .shouldShow，输入 updates 投影报告）：F11 可单测不触网；菜单每次右键重建、
-        // report 由 PanelModel 5s/30s 刷新，无陈旧窗口面。
+        // 批⑯ S1（D7）：壳自身新版本（Sparkle 定时检查发现）→ 首项；点击走
+        // checkForUpdates（用户发起 → Sparkle 恒走标准窗，徽标不弹窗语义不破）。
+        if updateService?.appUpdate.pending == true {
+            let appUpdateItem = NSMenuItem(
+                title: AppUpdateMenuEntry.title(version: updateService?.appUpdate.version),
+                action: #selector(showAppUpdate), keyEquivalent: "")
+            appUpdateItem.target = self
+            menu.addItem(appUpdateItem)
+        }
+        // 批⑧ §2.6：任一组件（CLI/内核/面板）可更新 → 「组件更新可用…」；
+        // 点击落 About 页组件更新区块。
         if UpdateMenuEntry.shouldShow(updates: model.report?.updates) {
             let updateItem = NSMenuItem(title: UpdateMenuEntry.title,
                                         action: #selector(openUpdateCenter), keyEquivalent: "")
             updateItem.target = self
             menu.addItem(updateItem)
+        }
+        // 分隔符规则（批⑯ 改）：两类更新项任一存在就加分隔符（原「组件更新项存在才加」）。
+        if menu.items.count > 0 {
             menu.addItem(NSMenuItem.separator())
         }
         let quit = NSMenuItem(title: "退出壳（内核继续运行）", action: #selector(quitShell), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
-        statusItem?.menu = menu
-        // WHY 借道 item.menu：NSStatusItem 弹出系统菜单需要 menu 归属；弹出后立即还原 nil
-        statusItem?.button?.performClick(sender)
-        DispatchQueue.main.async { [weak self] in self?.statusItem?.menu = nil }
+        return menu
+    }
+
+    /// 菜单「有新版本 vX 可用…」动作（批⑯ S1，D7）：用户发起检查 → Sparkle 标准窗
+    /// （userInitiated 恒自管）；「温和」约束只针对定时发现的路径，此处不适用。
+    @objc func showAppUpdate() {
+        updateService?.checkForUpdates()
     }
 
     /// 菜单「组件更新可用…」动作：开设置窗定向 About 页（组件更新区块含升级钮）。
@@ -487,28 +519,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: 图标四态（v0.4.6）
 
-    /// 图标刷新唯一写入点：合成图像（含代理绿点）+ 淡化 + 三态可辨 tooltip。
+    /// 图标刷新唯一写入点：合成图像（含代理绿点与更新徽标）+ 淡化 + 三态可辨 tooltip。
     /// WHY v0.4.6：色与形之外补 tooltip 文案兜底，悬停即可知运行/接入/停止。
-    /// 合成图为非 template（主形色已离屏渐变烘焙，v0.4.13 双色），不设 contentTintColor
-    /// ——对非 template 图是 no-op 死赋值（code-reviewer P3）。
+    /// 批⑯ S1：壳自身更新提醒态（UpdateService.appUpdate.pending）→ 右上琥珀徽标 +
+    /// tooltip 追加语。合成图为非 template（主形色已离屏渐变烘焙，v0.4.13 双色），
+    /// 不设 contentTintColor——对非 template 图是 no-op 死赋值（code-reviewer P3）。
     private func refreshIcon() {
         guard let button = statusItem?.button else { return }
         let scheme = Theme.currentScheme()
         let state = model.iconState // effective 系推导（v0.4.7：乐观值优先，点击即翻转）
-        button.image = StatusIcon.image(state, scheme: scheme)
+        let appUpdatePending = updateService?.appUpdate.pending == true
+        button.image = StatusIcon.image(state, scheme: scheme, updateBadge: appUpdatePending)
         button.alphaValue = StatusIcon.alpha(state)
-        button.toolTip = statusTooltip(state)
+        button.toolTip = StatusTooltip.text(state, appUpdatePending: appUpdatePending)
         // 速率 title 随运行态翻转即时隐藏/显现（停止态清空，opt-in 开时）
         refreshRateTitle()
-    }
-
-    /// tooltip 三态文案：active=代理开 / idle=代理关 / stopped，悬停可辨（v0.4.6）。
-    private func statusTooltip(_ state: StatusIconState) -> String {
-        switch state {
-        case .active: return "Tradewind · 运行中（系统代理已开启）"
-        case .idle: return "Tradewind · 运行中（系统代理已关闭）"
-        case .stopped: return "Tradewind · 已停止"
-        }
     }
 }
 

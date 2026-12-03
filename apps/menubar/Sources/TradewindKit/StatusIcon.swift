@@ -109,13 +109,17 @@ enum StatusIcon {
         state == .stopped ? 0.5 : 1
     }
 
-    /// canvasSide² point 品牌徽章 + 右下 6.5pt 代理绿点的合成状态栏图像。
+    /// canvasSide² point 品牌徽章 + 右下 6.5pt 代理绿点 + 右上 6.5pt 更新徽标的合成
+    /// 状态栏图像。绘制顺序：板 → 标 → 代理绿点 → 更新徽标（后画者覆盖上层，徽标
+    /// 恒在最上不随绿点有无失效）。
     /// WHY v0.5.0（2026-11-20 用户复测拍板 20pt，v0.4.15 曾 18pt）：菜单栏内容区
     /// ~24pt 上探安全；16/32px 资产插值 1.25x，渐变图形观感可接受（=v0.4.15 审查
     /// P3-4 先例）。纯函数：不读全局状态，双状态可单测。WHY scheme 参数保留但未用：
     /// 设计资产为固定品牌色（不随系统外观切换，Dock 图标同样恒定）；参数留给未来
     /// 深浅色变体。
-    static func image(_ state: StatusIconState, scheme: ColorScheme) -> NSImage? {
+    /// WHY updateBadge 默认 false（批⑯ S1，D6）：既有调用与测试零改动；壳自身新版
+    /// 提醒态（UpdateService.appUpdate.pending）由 App 层显式传入。
+    static func image(_ state: StatusIconState, scheme: ColorScheme, updateBadge: Bool = false) -> NSImage? {
         guard let glyph = brandImage() else { return nil }
         // 画布=canvasSide² point（大于资产逻辑尺寸 16pt，glyph 插值铺满）；非翻转坐标原点=左下
         let canvasSize = NSSize(width: canvasSide, height: canvasSide)
@@ -134,8 +138,12 @@ enum StatusIcon {
             // 标形：wing 渐变咬合位图 alpha 后叠入（双色；运行/停止换渐变组）
             gradientFilledMark(glyph, size: canvasSize, gradient: mark)
                 .draw(in: NSRect(origin: .zero, size: canvasSize))
-            guard showsProxyDot(state) else { return true }
-            drawProxyDot(in: canvasSize)
+            if showsProxyDot(state) {
+                drawProxyDot(in: canvasSize)
+            }
+            if updateBadge {
+                drawUpdateBadge(in: canvasSize)
+            }
             return true
         }
     }
@@ -152,6 +160,36 @@ enum StatusIcon {
         ring.lineWidth = 1
         NSColor(Color.primary.opacity(0.2)).setStroke()
         ring.stroke()
+    }
+
+    /// 右上 6.5pt 更新徽标（批⑯ S1，D6）：Theme.warn 琥珀填充 + 与 drawProxyDot 同款
+    /// 1pt primary 20% 描边环——同一视觉语言、同一绘制函数形态（绿点右下/徽标右上对称）。
+    /// WHY 独立于三态：stopped 态淡化由 App 层 alphaValue 承担，徽标照画（登记接受其
+    /// 随 button 一起变淡，D6）。
+    private static func drawUpdateBadge(in canvasSize: NSSize) {
+        let badge = NSRect(x: canvasSize.width - 7.5, y: canvasSize.height - 7.5,
+                           width: 6.5, height: 6.5)
+        NSColor(Theme.warn).setFill()
+        NSBezierPath(ovalIn: badge).fill()
+        let ring = NSBezierPath(ovalIn: badge.insetBy(dx: -0.5, dy: -0.5))
+        ring.lineWidth = 1
+        NSColor(Color.primary.opacity(0.2)).setStroke()
+        ring.stroke()
+    }
+}
+
+/// tooltip 三态文案 + 更新提醒追加语（批⑯ S1 从 AppDelegate.statusTooltip 提纯搬入：
+/// 判定纯函数可单测，App.refreshIcon 调用点只剩赋值）。
+enum StatusTooltip {
+    static func text(_ state: StatusIconState, appUpdatePending: Bool) -> String {
+        let base: String
+        switch state {
+        case .active: base = "Tradewind · 运行中（系统代理已开启）"
+        case .idle: base = "Tradewind · 运行中（系统代理已关闭）"
+        case .stopped: base = "Tradewind · 已停止"
+        }
+        // 悬停即可知定时检查发现了壳的新版本（与菜单项「有新版本可用…」同一词汇）
+        return appUpdatePending ? base + " · 有新版本可用" : base
     }
 }
 

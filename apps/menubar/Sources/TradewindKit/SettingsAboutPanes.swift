@@ -262,7 +262,7 @@ struct AboutPane: View {
     private var updateSection: some View {
         SettingsSection(title: "检查更新") {
             SettingsRow(label: "检查可用新版本",
-                        subtitle: "自动检查已启用（每日）；有更新时窗口内完成下载与安装") {
+                        subtitle: "自动检查已启用（每日）；发现新版本时菜单栏图标显示橙色圆点，点右键菜单里的更新项即可安装") {
                 updateButton("检查更新", disabled: !updateService.canCheckForUpdates) {
                     updateService.checkForUpdates()
                 }

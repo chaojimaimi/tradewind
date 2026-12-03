@@ -69,13 +69,24 @@ struct UpdateCenterReport: Codable, Equatable {
 // MARK: - 判定/展示纯函数（可单测；F11 壳测试不触网）
 
 /// 右键菜单「组件更新可用…」项（批⑧ §2.6 F14）：判定抽纯函数——输入 updates 投影
-/// 报告，输出是否显示；nil=从未检查过/旧 CLI → 不显示。showQuitMenu 每次右键重建菜单，
+/// 报告，输出是否显示；nil=从未检查过/旧 CLI → 不显示。菜单每次右键重建，
 /// 无陈旧窗口面；report 由 PanelModel 5s/30s 刷新保持新鲜。
 enum UpdateMenuEntry {
     static let title = "组件更新可用…"
 
     static func shouldShow(updates: UpdateCenterReport?) -> Bool {
         updates?.hasAvailableUpdate == true
+    }
+}
+
+/// 右键菜单「有新版本 vX 可用…」项（批⑯ S1）：壳自身 Sparkle 定时检查发现新版后的
+/// 菜单入口文案（点击 → checkForUpdates，用户发起 → Sparkle 标准窗，D7）。
+/// WHY 版本可选：D8 用 displayVersionString，appcast 缺 shortVersionString 且取不到
+/// 时 Sparkle 回落 build 号——仍可能为空/nil，此时退化为不带版本号的文案。
+enum AppUpdateMenuEntry {
+    static func title(version: String?) -> String {
+        guard let version, !version.isEmpty else { return "有新版本可用…" }
+        return "有新版本 \(version) 可用…"
     }
 }
 

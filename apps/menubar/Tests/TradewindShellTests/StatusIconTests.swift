@@ -102,6 +102,14 @@ import Testing
         #expect(cornerPixel.alphaComponent < 0.1)
     }
 
+    /// 绿点判定：Theme.ok sRGB(0.196,0.816,0.455) 绿主导且蓝显著低于绿——
+    /// 与品牌色区分（brand 双主题均蓝高于绿），避免主形青蓝误判为绿点。
+    private func isProxyDotGreen(_ color: NSColor) -> Bool {
+        color.alphaComponent > 0.9
+            && color.greenComponent > 0.6
+            && color.blueComponent < color.greenComponent - 0.15
+    }
+
     // MARK: 像素取样辅助
 
     /// 合成图绘入 16×16 RGBA 位图后读指定点颜色（换算 sRGB 分量比对）。
@@ -120,12 +128,35 @@ import Testing
         return try #require(color.usingColorSpace(.sRGB))
     }
 
-    /// 绿点判定：Theme.ok sRGB(0.196,0.816,0.455) 绿主导且蓝显著低于绿——
-    /// 与品牌色区分（brand 双主题均蓝高于绿），避免主形青蓝误判为绿点。
-    private func isProxyDotGreen(_ color: NSColor) -> Bool {
+    /// 琥珀判定：Theme.warn sRGB(1.0,0.702,0.251)——红主导、绿中段、蓝低，
+    /// 与绿点/主形青蓝/深色板均不重叠。
+    private func isUpdateBadgeAmber(_ color: NSColor) -> Bool {
         color.alphaComponent > 0.9
-            && color.greenComponent > 0.6
-            && color.blueComponent < color.greenComponent - 0.15
+            && color.redComponent > 0.85
+            && color.greenComponent > 0.5 && color.greenComponent < 0.85
+            && color.blueComponent < 0.5
+    }
+
+    // MARK: 批⑯ S1 更新徽标（右上琥珀点）
+
+    /// 徽标像素：右上 NSRect(x:12.5, y:12.5, 6.5, 6.5) 中心 draw (15.75,15.75) →
+    /// 位图 top-left 原点 y=20−15.75−0.5=3.75 向下取整=3、x=15 → (15,3) 为琥珀。
+    @Test func updateBadgePaintsAmberDotAtTopRight() throws {
+        let idle = try #require(StatusIcon.image(.idle, scheme: .light, updateBadge: true))
+        #expect(isUpdateBadgeAmber(try pixelColor(of: idle, x: 15, y: 3)))
+    }
+
+    /// 默认参数（updateBadge: false）同位非琥珀——既有调用零改动的锁点。
+    @Test func updateBadgeOffByDefaultLeavesSamePixelNonAmber() throws {
+        let idle = try #require(StatusIcon.image(.idle, scheme: .light))
+        #expect(!isUpdateBadgeAmber(try pixelColor(of: idle, x: 15, y: 3)))
+    }
+
+    /// active + updateBadge：右下绿点 (15,15) 与右上徽标 (15,3) 两点共存。
+    @Test func updateBadgeCoexistsWithProxyDotOnActive() throws {
+        let active = try #require(StatusIcon.image(.active, scheme: .light, updateBadge: true))
+        #expect(isProxyDotGreen(try pixelColor(of: active, x: 15, y: 15)))
+        #expect(isUpdateBadgeAmber(try pixelColor(of: active, x: 15, y: 3)))
     }
 }
 
@@ -178,5 +209,28 @@ import Testing
     @Test func missingRatesYieldNil() {
         #expect(RateTitle.forModel(enabled: true, running: true,
                                    down: nil, up: Self.up) == nil)
+    }
+}
+
+// MARK: - 批⑯ S1（StatusTooltip 提纯：三态文案 + 更新提醒追加语）
+
+/// tooltip 文案自 AppDelegate.statusTooltip 原样搬入：三态基文案不变、pending 追加。
+@Suite struct StatusTooltipTests {
+    @Test func threeStateBaseTextsUnchanged() {
+        #expect(StatusTooltip.text(.active, appUpdatePending: false)
+            == "Tradewind · 运行中（系统代理已开启）")
+        #expect(StatusTooltip.text(.idle, appUpdatePending: false)
+            == "Tradewind · 运行中（系统代理已关闭）")
+        #expect(StatusTooltip.text(.stopped, appUpdatePending: false)
+            == "Tradewind · 已停止")
+    }
+
+    @Test func pendingAppendsUpdateNotice() {
+        #expect(StatusTooltip.text(.active, appUpdatePending: true)
+            == "Tradewind · 运行中（系统代理已开启） · 有新版本可用")
+        #expect(StatusTooltip.text(.idle, appUpdatePending: true)
+            == "Tradewind · 运行中（系统代理已关闭） · 有新版本可用")
+        #expect(StatusTooltip.text(.stopped, appUpdatePending: true)
+            == "Tradewind · 已停止 · 有新版本可用")
     }
 }

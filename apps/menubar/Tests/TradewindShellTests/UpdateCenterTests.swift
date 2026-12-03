@@ -145,6 +145,21 @@ private let checkLineFull = #"{"checked_at":1700000100,"cli":{"current":"0.5.0-m
     }
 }
 
+// MARK: - 批⑯ S1（壳自身新版本菜单项文案）
+
+@Suite struct AppUpdateMenuEntryTests {
+    /// 有版本（D8：displayVersionString，v0.5.0-m3f12 形态）→ 带版本号
+    @Test func titleWithVersionIncludesIt() {
+        #expect(AppUpdateMenuEntry.title(version: "v0.5.0-m3f13") == "有新版本 v0.5.0-m3f13 可用…")
+    }
+
+    /// 版本未知（appcast 缺 shortVersionString 且取不到 / 空串）→ 退化不带版本号
+    @Test func titleWithoutVersionOrEmptyFallsBack() {
+        #expect(AppUpdateMenuEntry.title(version: nil) == "有新版本可用…")
+        #expect(AppUpdateMenuEntry.title(version: "") == "有新版本可用…")
+    }
+}
+
 // MARK: - CoreBridge 桥（参数拼装 + 超时档 + 恒退出 0 解码契约）
 
 @Suite struct UpdateCenterBridgeTests {
