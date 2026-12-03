@@ -12,6 +12,10 @@
 // data_dir/bin 的二进制与校验文件再 stop/start 即可以 root 执行任意代码。
 // 批⑥b（§4.1）：内核工作目录收进锚目录内的 service-data/（root:wheel 0700），服务
 // 与内核日志收进锚目录内的 logs/——内核工作目录不再是用户数据目录。
+// 批⑯-b（reinstall 竞态修复）：launchctl bootout 是异步的——SIGTERM 发出即返回，
+// 旧服务要优雅停掉在跑的核才退出；期间 bootstrap 被 launchd 以 37（Operation
+// already in progress）拒绝（2026-12-03 真机）。尾段改为 bootout → 等旧服务退出
+// → bootstrap（有界重试）。
 package service
 
 import (
@@ -24,6 +28,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/chaojimaimi/tradewind/internal/core"
 )
@@ -49,8 +54,8 @@ func (realLaunchctl) Run(args ...string) error {
 // Install 执行 helper 安装子命令
 // （`tradewind install --data-dir <p> --data-uid <n> --exec-dir <e>`）：校验 argv →
 // 执行目录归 root 所有 → root 内核副本一致性校验 → 建 root 专属目录布局 → 写
-// service.json + daemon plist → bootout（幂等，失败忽略）→ bootstrap。必须 root
-// （提权脚本调用；非 root 直接报错，绝不静默降级为用户态写系统目录）。
+// service.json + daemon plist → bootout → 等旧服务退出 → bootstrap（有界重试）。必须
+// root（提权脚本调用；非 root 直接报错，绝不静默降级为用户态写系统目录）。
 func Install(dataDir string, dataUID int, execDir string, stdout io.Writer) error {
 	if os.Geteuid() != 0 {
 		return errors.New("service: install must run as root (via `tradewind tun install`)")
@@ -99,6 +104,8 @@ func (p installPlan) coreHome() string { return CoreHomeIn(p.configDir) }
 
 // installDaemon 安装核心（目录落点参数化——测试指向临时目录，绝不触碰真实系统
 // 目录/launchd）。先校验后落盘：任一校验失败不写任何锚文件、不碰 launchd。
+// launchd 序 = bootout → 等旧服务退出 → bootstrap（有界重试）：bootout 发出即返回
+// （异步），不等旧服务退出就 bootstrap 会撞 launchd 的 37 拒绝（批⑯-b）。
 func installDaemon(p installPlan, lc launchctlRunner, stdout io.Writer) error {
 	cfg, plist, err := planInstall(p)
 	if err != nil {
@@ -113,12 +120,61 @@ func installDaemon(p installPlan, lc launchctlRunner, stdout io.Writer) error {
 	if err := lc.Run("bootout", "system/"+DaemonLabel); err != nil {
 		fmt.Fprintf(stdout, "service: bootout skipped (%v)\n", err) // 未加载时的幂等分支
 	}
+	waitForServiceGone(lc, stdout)
 	plistPath := filepath.Join(p.launchDaemonsDir, DaemonLabel+".plist")
-	if err := lc.Run("bootstrap", "system", plistPath); err != nil {
+	if err := bootstrapWithRetry(lc, plistPath, stdout); err != nil {
 		return fmt.Errorf("service: bootstrap daemon: %w", err)
 	}
 	fmt.Fprintf(stdout, "service: installed (helper=%s)\n", cfg.HelperPath)
 	return nil
+}
+
+// 批⑯-b 缝变量：等待/重试的节拍固定在生产值（测试 install_bootout_test.go A1–A5
+// 换计数桩并 t.Cleanup 还原——生产路径不读任何可变配置）。
+var (
+	serviceGoneTimeout = 15 * time.Second // 旧服务关停上界：killGrace 5s + SIGKILL + launchd 收尾
+	serviceGonePoll    = 100 * time.Millisecond
+	bootstrapAttempts  = 3
+	bootstrapRetryWait = 500 * time.Millisecond
+	serviceSleep       = time.Sleep // 测试缝
+)
+
+// waitForServiceGone 轮询到旧服务从 launchd domain 消失（launchctl print 非 0 =
+// Could not find service，真机核实 exit 113）。bootout 发出即返回，旧服务优雅停核
+// 期间仍在 domain 内，此时 bootstrap 被 launchd 以 37 拒绝（2026-12-03 真机）。
+// 有界：超时后服务仍在 domain 内 → 留痕后照常 bootstrap，由 launchd 的拒绝经错误如实报出。
+// 顺序固定「先探后等」：timeout=0 时恰探一次、零等待。
+func waitForServiceGone(lc launchctlRunner, stdout io.Writer) {
+	target := "system/" + DaemonLabel
+	deadline := time.Now().Add(serviceGoneTimeout)
+	for {
+		if err := lc.Run("print", target); err != nil {
+			return // 已不在 domain 内（含 bootout 被跳过的「从未加载」分支）
+		}
+		if !time.Now().Before(deadline) {
+			fmt.Fprintf(stdout, "service: old service still present %s after bootout; bootstrapping anyway\n", serviceGoneTimeout)
+			return
+		}
+		serviceSleep(serviceGonePoll)
+	}
+}
+
+// bootstrapWithRetry 有界重试：launchd 对仍在收尾的 label 一律拒绝，错误文本不可
+// 依赖（不嗅探错误类型，批⑬ D2）——任何失败按同一节律重试，耗尽后报最后一次；
+// 末次失败后不再等待。
+func bootstrapWithRetry(lc launchctlRunner, plistPath string, stdout io.Writer) error {
+	var err error
+	for attempt := 1; attempt <= bootstrapAttempts; attempt++ {
+		err = lc.Run("bootstrap", "system", plistPath)
+		if err == nil {
+			return nil
+		}
+		if attempt < bootstrapAttempts {
+			fmt.Fprintf(stdout, "service: bootstrap attempt %d/%d failed (%v); retrying\n", attempt, bootstrapAttempts, err)
+			serviceSleep(bootstrapRetryWait)
+		}
+	}
+	return err
 }
 
 // planInstall 校验参数并生成锚内容（service.json 结构 + plist 字节）。

@@ -254,7 +254,9 @@ func TestTunReinstallRecoversWithStaleHelper(t *testing.T) {
 
 // TestTunReinstallRecoveryFailReportsBoth T3：兜底恢复也失败（探针红后
 // waitServiceCore 恒败——窗口缩到 100ms，45s 轮询不可入测）→ err 同时携带提权
-// cause、恢复失败警示与 reconverge 自带的 `tun on` 指引（合并双错契约）。
+// cause、恢复失败警示与 reconverge 自带的 `tun on` 指引（合并双错契约）。批⑯-b：
+// 外层失败臂追加的「请重试 `tradewind tun reinstall`」（服务不在 launchd 时 `tun on`
+// 走不通，两种子场景都有效的是 reinstall）也在此钉住。
 func TestTunReinstallRecoveryFailReportsBoth(t *testing.T) {
 	home, env, _, log, _ := arrangeReinstallFail(t)
 	elevateCause := errors.New("app: 提权脚本执行失败（exit status 1）")
@@ -271,7 +273,7 @@ func TestTunReinstallRecoveryFailReportsBoth(t *testing.T) {
 	if !errors.Is(err, elevateCause) {
 		t.Fatalf("err = %v, want errors.Is the elevation cause", err)
 	}
-	for _, want := range []string{"提权脚本执行失败", "网络可能中断", "请执行 `tradewind tun on`"} {
+	for _, want := range []string{"提权脚本执行失败", "网络可能中断", "请执行 `tradewind tun on`", "请重试 `tradewind tun reinstall`"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("err = %v, want it to carry %q (cause + recovery failure + guidance)", err, want)
 		}

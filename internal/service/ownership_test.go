@@ -532,7 +532,7 @@ func TestInstallWithRejectsUntrustedExecDir(t *testing.T) {
 }
 
 // TestInstallWithChecksOwnershipThenInstalls 信任链复核针对的正是 --exec-dir，且发生
-// 在任何落盘之前；通过后才落锚并 bootout → bootstrap。
+// 在任何落盘之前；通过后才落锚并 bootout → print（等旧服务退出，批⑯-b）→ bootstrap。
 func TestInstallWithChecksOwnershipThenInstalls(t *testing.T) {
 	p := newInstallPlan(t)
 	seedRootCoreCopy(t, p, "")
@@ -559,7 +559,7 @@ func TestInstallWithChecksOwnershipThenInstalls(t *testing.T) {
 		t.Fatalf("anchor at ownership-check time = %s, want absent (check must precede any write)", anchorAtCheck)
 	}
 	readWrittenAnchor(t, p) // 缺文件时自行 Fatalf
-	if len(lc.calls) != 2 {
-		t.Fatalf("launchctl calls = %v, want bootout + bootstrap", lc.calls)
+	if len(lc.calls) != 3 {
+		t.Fatalf("launchctl calls = %v, want bootout + print + bootstrap", lc.calls)
 	}
 }

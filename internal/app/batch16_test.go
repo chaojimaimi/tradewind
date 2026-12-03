@@ -10,6 +10,8 @@ package app
 //     覆盖（直调 postHandshake；绝不走 Run/cleanupResidues/StopW 真实路径——
 //     restoreSysProxyIfApplied 无注入缝，批④事故先例）。
 //
+// 批⑯-b（V1 折入）的 R10–R12 在 batch16b_test.go。
+//
 // 红线：全部桩化——绝不真实提权/真 networksetup/真 launchd/真服务。applied=true
 // 只播种在 fake runner 环境或直调 postHandshake 的用例；所有 sysproxy 写入都经
 // env.sysproxyRunner 的 fake。TestMain 护栏（testmain_test.go）不动。

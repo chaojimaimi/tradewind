@@ -14,6 +14,12 @@
 //     TryAcquire 必成功）继续成立。
 //   - 调用面约束：失败兜底与成功后的重收敛都只接 force（reinstall）——force=false
 //     的调用点在 `tun on` 锁段一内（持 mutation lock），门控见 tunInstallWith。
+//
+// 批⑯-b：重收敛 stopStart 之后的两失败臂（spawnStart / tunWaitReady）在快照为
+// true 时把「系统代理已随旧会话关闭」说出口——旧 start 一旦停掉，其关停序列已按
+// 备份还原代理（applied→false），尾部恢复不会再跑，此前用户重试成功后代理仍是关
+// 的且全程无一行提示；外层恢复失败臂追加「请重试 `tradewind tun reinstall`」
+// （服务不在 launchd 时 `tun on` 的 preflight 走不通，reinstall 两种子场景都有效）。
 package app
 
 import (
@@ -60,7 +66,7 @@ func recoverTunAfterFailedReinstall(home paths.Home, env tunEnv, cause error) er
 	}
 	fmt.Printf("warning: reinstall 未完成（%v）；正在恢复 TUN 会话…\n", cause)
 	if err := tunReconvergeTunSession(home, env); err != nil {
-		return fmt.Errorf("app: reinstall 未完成，TUN 会话恢复失败（root core 已停，网络可能中断）: %w；%v", cause, err)
+		return fmt.Errorf("app: reinstall 未完成，TUN 会话恢复失败（root core 已停，网络可能中断）: %w；%v；请重试 `tradewind tun reinstall`", cause, err)
 	}
 	return fmt.Errorf("app: reinstall 未完成，TUN 会话已自动恢复（可重试 `tradewind tun reinstall`）: %w", cause)
 }
@@ -132,11 +138,19 @@ func tunReconvergeTunSession(home paths.Home, env tunEnv) error {
 			fmt.Printf("tun: old-start stop failed (%v); re-check: old start exited (pidfile missing or unparseable), continuing re-convergence\n", err)
 		}
 	}
+	// 旧 start 一旦停掉（stopStart 成功或复检确认已退），它的关停序列已按备份把系统代理
+	// 还原（applied→false）；此后重收敛若失败，尾部恢复不会执行。快照为 true 时必须把
+	// 「系统代理已关」说出口（2026-12-03 真机：兜底重收敛超时，用户重试成功后代理仍是关的，
+	// 全程无一行提示）。快照 false/读失败不加——没有可丢失的意图（读失败已在开头警告）。
+	proxyLost := ""
+	if preApplied {
+		proxyLost = "；系统代理已随旧会话关闭，会话恢复后请执行 `tradewind sysproxy on` 重新开启"
+	}
 	if err := env.spawnStart(); err != nil {
-		return fmt.Errorf("app: 重装后重收敛 TUN 会话失败（拉起 start）: %v；%s", err, guidance)
+		return fmt.Errorf("app: 重装后重收敛 TUN 会话失败（拉起 start）: %v；%s%s", err, guidance, proxyLost)
 	}
 	if _, err := tunWaitReady(context.Background(), home, env, true); err != nil {
-		return fmt.Errorf("app: 重装后重收敛 TUN 会话失败（TUN core 未就绪）: %v；%s", err, guidance)
+		return fmt.Errorf("app: 重装后重收敛 TUN 会话失败（TUN core 未就绪）: %v；%s%s", err, guidance, proxyLost)
 	}
 	// ★ 意图恢复（best-effort：会话已就绪，恢复失败只警告、不推翻主线）
 	if err := tunRestoreSysProxyAfterReconverge(home, env, preApplied); err != nil {

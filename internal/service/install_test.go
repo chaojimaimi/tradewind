@@ -11,13 +11,43 @@ import (
 	"testing"
 )
 
-// fakeLaunchctl 记录 launchctl 调用（绝不触碰真实 launchd）。
+// fakeLaunchctl 记录 launchctl 调用（绝不触碰真实 launchd）。可配置字段（批⑯-b
+// A1–A5 用）：bootoutErr 非 nil = bootout 返回该错误（「未加载」幂等分支）；
+// printPresent >0 = print 还成功的次数（服务仍在 domain 内），耗尽后返回
+// Could not find service，<0 = 恒成功（服务卡死不退）；bootstrapFailures >0 =
+// bootstrap 前几次失败，<0 = 恒失败。默认零值行为不变：全部成功。
 type fakeLaunchctl struct {
-	calls [][]string
+	calls             [][]string
+	bootoutErr        error
+	printPresent      int
+	bootstrapFailures int
 }
 
 func (f *fakeLaunchctl) Run(args ...string) error {
 	f.calls = append(f.calls, args)
+	switch args[0] {
+	case "bootout":
+		if f.bootoutErr != nil {
+			return f.bootoutErr
+		}
+	case "print":
+		if f.printPresent < 0 {
+			return nil
+		}
+		if f.printPresent > 0 {
+			f.printPresent--
+			return nil
+		}
+		return errors.New("Could not find service")
+	case "bootstrap":
+		if f.bootstrapFailures < 0 {
+			return errors.New("Bootstrap failed: 37: Operation already in progress")
+		}
+		if f.bootstrapFailures > 0 {
+			f.bootstrapFailures--
+			return errors.New("Bootstrap failed: 37: Operation already in progress")
+		}
+	}
 	return nil
 }
 
@@ -108,7 +138,7 @@ func TestInstallRequiresRoot(t *testing.T) {
 // service.json 的 helper_path/core_bin/sidecar 全部指向执行目录（root 属主副本），
 // 内核工作目录/内核 sock/代理 sock/日志收进锚目录，归一化输入留在数据目录；
 // plist ProgramArguments 用 helper_path（不再是遗留位置）；launchctl 序 = bootout
-// → bootstrap。
+// → print（等旧服务退出）→ bootstrap（批⑯-b）。
 func TestInstallDaemonWritesRootOwnedLayout(t *testing.T) {
 	p := newInstallPlan(t)
 	seedRootCoreCopy(t, p, "")
@@ -183,10 +213,11 @@ func TestInstallDaemonWritesRootOwnedLayout(t *testing.T) {
 	}
 
 	plistPath := filepath.Join(p.launchDaemonsDir, DaemonLabel+".plist")
-	if len(lc.calls) != 2 ||
+	if len(lc.calls) != 3 ||
 		strings.Join(lc.calls[0], " ") != "bootout system/"+DaemonLabel ||
-		strings.Join(lc.calls[1], " ") != "bootstrap system "+plistPath {
-		t.Fatalf("launchctl calls = %v, want [bootout system/%s] then [bootstrap system %s]", lc.calls, DaemonLabel, plistPath)
+		strings.Join(lc.calls[1], " ") != "print system/"+DaemonLabel ||
+		strings.Join(lc.calls[2], " ") != "bootstrap system "+plistPath {
+		t.Fatalf("launchctl calls = %v, want [bootout system/%s] then [print system/%s] then [bootstrap system %s]", lc.calls, DaemonLabel, DaemonLabel, plistPath)
 	}
 }
 
