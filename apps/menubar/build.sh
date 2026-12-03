@@ -130,6 +130,15 @@ elif grep -qi sparkle "$DIR/Package.swift"; then
   exit 1
 fi
 
+# 构建机工具链 rpath 清理（批⑯ B1）：swift build 给产物注入指向构建机 Xcode 工具链的
+# LC_RPATH——用户机没有该路径；dyld 要逐项试到 @executable_path/../Frameworks 才解析到
+# Sparkle，XProtect 每次扫描还会记一条 failed on rPathCmd。壳的 Swift 依赖全是
+# /usr/lib/swift 绝对路径，删之安全；脚本自带两道闸（见 strip-toolchain-rpath.sh）。
+# 必须在 codesign 之前（install_name_tool 改写 Mach-O）。传入的 Frameworks 目录由上面
+# 的 Sparkle 嵌入段创建；它不存在时脚本以 exit 2 中止——有意的 fail-fast（没有 Sparkle
+# 的产物本就不该走出构建，与上一段 Package.swift 守卫同向）。
+"$DIR/strip-toolchain-rpath.sh" "$STAGE/Contents/MacOS/Tradewind" "$STAGE/Contents/Frameworks"
+
 # Info.plist 产物化（批⑪ E6）：生成逻辑收敛到 gen-info-plist.sh（build.sh 与单测共用
 # 同一份产物面；SUFeedURL/SUEnableAutomaticChecks/SUScheduledCheckInterval 的 WHY 注释
 # 随 heredoc 迁入该脚本），plutil -lint 兜底格式校验。

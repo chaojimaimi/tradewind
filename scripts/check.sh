@@ -9,29 +9,32 @@ cd "$(dirname "$0")/.."
 
 fail() { echo "check: FAIL: $*" >&2; exit 1; }
 
-echo "== [1/6] gofmt"
+echo "== [1/7] gofmt"
 UNFORMATTED="$(gofmt -l . | grep -v '^\.build/' || true)"
 [ -z "$UNFORMATTED" ] || fail "unformatted files: $UNFORMATTED"
 
-echo "== [2/6] go vet"
+echo "== [2/7] go vet"
 go vet ./...
 
-echo "== [3/6] go test ./... (json log: /tmp/tradewind-check-go-test.json)"
+echo "== [3/7] go test ./... (json log: /tmp/tradewind-check-go-test.json)"
 if ! go test ./... -json > /tmp/tradewind-check-go-test.json; then
   grep '"Action":"fail"' /tmp/tradewind-check-go-test.json | head -20 || true
   fail "go test failed (full json log: /tmp/tradewind-check-go-test.json)"
 fi
 
-echo "== [4/6] go test -race (core packages)"
+echo "== [4/7] go test -race (core packages)"
 go test -race ./internal/app ./internal/core ./internal/service ./internal/panel ./internal/subscription ./internal/synth
 
-echo "== [5/6] shell syntax"
+echo "== [5/7] shell syntax"
 for s in scripts/*.sh apps/menubar/*.sh; do
   bash -n "$s"
 done
 
-echo "== [6/6] release chain tests (GATE_STRICT=1)"
+echo "== [6/7] release chain tests (GATE_STRICT=1)"
 GATE_STRICT=1 bash scripts/release_test.sh
+
+echo "== [7/7] menubar build rpath tests (批⑯ B1：strip-toolchain-rpath.sh stub 单测)"
+bash apps/menubar/build_rpath_test.sh
 
 if [ "${1:-}" = "--with-swift" ]; then
   echo "== swift test (full)"

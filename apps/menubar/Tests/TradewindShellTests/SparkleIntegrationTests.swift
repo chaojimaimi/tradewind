@@ -26,6 +26,17 @@ import Testing
         let buildSh = try String(contentsOf: menubar.appendingPathComponent("build.sh"),
                                  encoding: .utf8)
         #expect(buildSh.contains("gen-info-plist.sh"))
+        // 批⑯ B1 防回退锁点：构建机工具链 rpath 清理必须在签名前跑（build.sh 经
+        // strip-toolchain-rpath.sh 删 Xcode 工具链 LC_RPATH + 两道闸，F11 XProtect 实录）。
+        // WHY 锁调用行而非脚本名：上方注释里也出现了脚本名，只匹配名字时「删调用、
+        // 留注释」的回退不会转红（主代理变异复验 M12 实录）。
+        let stripCall = try #require(
+            buildSh.range(of: #""$DIR/strip-toolchain-rpath.sh" "$STAGE/Contents/MacOS/Tradewind""#),
+            "build.sh 必须经调用行接入 strip-toolchain-rpath.sh（注释里的脚本名不算）")
+        // 顺序锁点：install_name_tool 改写 Mach-O 会作废签名，清理必须先于首个 codesign。
+        let firstSign = try #require(buildSh.range(of: "codesign --force"))
+        #expect(stripCall.lowerBound < firstSign.lowerBound,
+                "strip-toolchain-rpath.sh 必须先于 codesign 调用")
 
         // 产物校验：真跑 gen-info-plist.sh 到临时文件（进程外，与 build.sh 同一入口）
         // → plutil -lint → 逐键 plutil -extract raw 断言值。
