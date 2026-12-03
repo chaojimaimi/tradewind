@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -298,8 +299,12 @@ func TestTunOnRollbackWithSysproxyIntent(t *testing.T) {
 	}
 }
 
-// TestTunOnKillTimeoutAbandons kill 超时 + 垂死等待仍不退 → 放弃不 spawn（旧 start
-// 仍持 flock；settings 已回写一致、无漂移，仅缺手动 start 收敛）。
+// TestTunOnKillTimeoutAbandons 批⑭契约变更（D7/c1-c）重写：stopStart 失败 → 复检
+// oldStartStillBlocking——pid 存活（写测试进程自身 pid）且窗口内不退（桩
+// waitPidExit=false）→ abandon 指引重试 `tradewind tun on`、零 spawn。旧契约
+// 「pidfile 写死 pid → abandon」已死：999999 必死 → 复检通过 → 保守回滚
+// （见 TestTunOnKillTimeoutThenDyingExits）；「垂死窗口 pidfile 消失」判据
+// （tunDyingWait）已随 D3 删除。
 func TestTunOnKillTimeoutAbandons(t *testing.T) {
 	home := paths.Home(stubSocketDir(t))
 	seedTunOffHome(t, home)
@@ -307,16 +312,14 @@ func TestTunOnKillTimeoutAbandons(t *testing.T) {
 	env.stopStart = func(paths.Home) error {
 		return errors.New("did not exit within 20s")
 	}
-	if err := os.WriteFile(home.PIDFile(), []byte("999999\n"), 0o600); err != nil {
+	env.waitPidExit = func(int, time.Duration) bool { return false } // 旧 start 仍存活
+	if err := os.WriteFile(home.PIDFile(), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	old := tunDyingWindow
-	tunDyingWindow = 80 * time.Millisecond
-	t.Cleanup(func() { tunDyingWindow = old })
 
 	err := tunOnWith(context.Background(), home, env)
-	if err == nil || !strings.Contains(err.Error(), "tradewind start") {
-		t.Fatalf("err = %v, want abandon with manual-start guidance", err)
+	if err == nil || !strings.Contains(err.Error(), "tradewind tun on") {
+		t.Fatalf("err = %v, want abandon with retry-`tun on` guidance (D7)", err)
 	}
 	if *spawns != 0 {
 		t.Fatalf("spawn count = %d, want 0 (abandon, no spawn while flock held)", *spawns)
@@ -326,8 +329,11 @@ func TestTunOnKillTimeoutAbandons(t *testing.T) {
 	}
 }
 
-// TestTunOnKillTimeoutThenDyingExits kill 超时但垂死期内退出 → 按回滚序重拉（二轮
-// 复核点②细化：settings 已回写、正向 spawn 未执行，仅回滚重拉 1 次）。
+// TestTunOnKillTimeoutThenDyingExits 批⑭契约变更（c1-c）改为复检通过臂：stopStart
+// 失败 + pidfile 记必死 pid（999999 超出 macOS pid 上限 → 真 waitForExit 首轮即
+// 真，只轮询 liveness、不发信号——红线安全）→ 复检通过 → 保守回滚。断言不变
+// （errTunRolledBack、spawns==1、settings 回写）；旧语义「垂死窗口内 pidfile 消失
+// 才回滚」已随 tunDyingWait 删除（D3）。
 func TestTunOnKillTimeoutThenDyingExits(t *testing.T) {
 	home := paths.Home(stubSocketDir(t))
 	seedTunOffHome(t, home)
@@ -338,13 +344,6 @@ func TestTunOnKillTimeoutThenDyingExits(t *testing.T) {
 	if err := os.WriteFile(home.PIDFile(), []byte("999999\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	old := tunDyingWindow
-	tunDyingWindow = 2 * time.Second
-	t.Cleanup(func() { tunDyingWindow = old })
-	go func() {
-		time.Sleep(150 * time.Millisecond)
-		_ = os.Remove(home.PIDFile()) // 模拟旧 start 优雅退出尾步（pidfile 删除）
-	}()
 
 	if err := tunOnWith(context.Background(), home, env); !errors.Is(err, errTunRolledBack) {
 		t.Fatalf("dying-exit rollback err = %v, want errTunRolledBack sentinel (批⑩ P2-2)", err)

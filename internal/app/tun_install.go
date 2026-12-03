@@ -117,7 +117,8 @@ func tunInstallWith(home paths.Home, env tunEnv, force bool) error {
 	}
 	fmt.Println("tun: privileged service installed")
 	// 只有 reinstall 重收敛：`tun on` 的前置安装（force=false）自身随后就会走
-	// converge，且它已持有 mutation lock——在这里再收敛会双重重启并自锁。
+	// converge，且它仍处在锁段一内（持 mutation lock）——在这里再收敛会双重重启，
+	// 且 preflight 持锁 × stopStart 等旧 start 退出会复发 H1 锁序反转（批⑭）。
 	if force {
 		if err := tunReconvergeTunSession(home, env); err != nil {
 			return err
@@ -138,8 +139,14 @@ func tunInstallWith(home paths.Home, env tunEnv, force bool) error {
 // 错误类型，超时/拒杀/损坏 pidfile 走同一「读 pidfile → 垂死窗口轮询 → 判定」）：
 // 已退则留痕继续收敛，仍阻塞才报错。窗口复用 tunDyingWindow（D5）；判据用 pid
 // 存活而非 tunDyingWait 的「pidfile 消失」信号（D7：旧 start 被硬杀且 pidfile
-// 残留时后者会误判仍存活而放弃收敛）。不自动 fallback `tun on`（D1）：本函数已
-// 持 mutation lock，命令内嵌套调 `tun on` 编排会撞锁（F12）。
+// 残留时后者会误判仍存活而放弃收敛）。不自动 fallback `tun on`（批⑬ D1）：失败
+// 走显式指引而非嵌套完整编排（原「已持锁嵌套会撞锁」的理由随批⑭ c1-e 去锁失效，
+// D1 裁决本身不变）。
+//
+// 批⑭ c1-e（D4）：整体去锁——本函数无持久化写点（不写 settings/state），spawn+
+// waitReady 45s 轮询不该持锁；且批⑬ 版本持锁调 stopStart，与 start 侧关停序列取
+// 同一把锁构成锁序反转（同 tun on/off 的 H1，批⑭ F4）。与并发切换编排的交错靠
+// 调用方幂等判定兜底（stopStart 失败复检已由批⑬ C2 覆盖）。
 func tunReconvergeTunSession(home paths.Home, env tunEnv) error {
 	settings, err := store.LoadSettings(home)
 	if err != nil {
@@ -148,12 +155,6 @@ func tunReconvergeTunSession(home paths.Home, env tunEnv) error {
 	if !settings.TunEnabled {
 		return nil
 	}
-	// 与 tun on/off 同一把 mutation lock：重收敛期间并发的切换编排串行化而非交错
-	lock, err := AcquireMutationLock(home)
-	if err != nil {
-		return err
-	}
-	defer lock.Release()
 	const guidance = "请执行 `tradewind tun on` 恢复会话"
 	if err := env.stopStart(home); err != nil {
 		pid, blocking, readErr := oldStartStillBlocking(home, env)
