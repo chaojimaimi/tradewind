@@ -13,6 +13,10 @@ struct ProxyGroup: Identifiable, Equatable {
         let delay: Int?
         /// 成员本身是策略组=嵌套组，视图据此渲染「组」徽标（v0.4.4）
         let isGroup: Bool
+        /// 机场信息伪节点（批⑮ U1-c）：「到期/剩余流量」类账户信息行，不可选、
+        /// 灰显 + ℹ️ 徽标。WHY 默认值：带默认值的 var 不破坏 memberwise 直构点
+        /// （测试等既有构造不用逐个补参）
+        var isInfo = false
         /// 旗帜（批⑪ c10，P4）：构建时一次算好——CountryFlag 扫描较重（中文别名
         /// contains + uppercased + 城市表），逐行重复调用在百节点组下纯浪费
         let flag: String
@@ -28,8 +32,10 @@ struct ProxyGroup: Identifiable, Equatable {
     let fixed: String?
 
     /// 出站模式徽标（v0.4.16 用户拍板"全自动/手动固定两种模式可视化"）。
-    /// 锚定当前查看组的出口语义：Selector 出口落嵌套组=自动引擎接管；落节点=手动；
+    /// 锚定所属组的出口语义：Selector 出口落嵌套组=自动引擎接管；落节点=手动；
     /// URLTest 看内核 fixed 字段（固定态 vs 自动选择中）。其余类型无此语义不显示。
+    /// 批⑮ U1-d：顶部节点卡取出口归属组（exitPresentation.owner）的徽标，不再锚定
+    /// 正在查看的组——顶部卡是真实出口的只读投影，动作恒作用于正在查看的组。
     var modeBadge: String? {
         switch type {
         case "Selector":
@@ -193,23 +199,54 @@ final class PanelModel: ObservableObject {
     /// 有意保留），所以"不订阅"也省不下任何工作。
     var intake: Bool { effectiveSysProxy || effectiveTUN }
     var iconState: StatusIconState { StatusIcon.state(running: effectiveRunning, intake: intake) }
-    /// 当前节点延迟：activeGroup.nodes 中 currentNode 匹配项的 delay。
-    /// WHY 下沉为模型计算属性：视图内查找无法单测（M3-plan §3.2）
-    var currentNodeDelay: Int? {
-        guard let group = activeGroup, let node = group.currentNode else { return nil }
-        return group.nodes.first { $0.name == node }?.delay
+
+    /// 出口组（批⑮ U1-d 方案甲，2026-12-03 用户拍板"顶部按出口归属渲染"）：
+    /// groups 内未被任何组引用的顶层 Selector，多个时取 groups 顺序（字典序）首个，
+    /// 稳定可预期；无（Relay/LoadBalance 作出口的订阅等，D3 边界）→ nil 回落现状。
+    /// WHY「被引用」只数 groups 成员的 nodes：GLOBAL 聚合组已被 refreshGroups 剔除
+    /// （真机 GLOBAL.all 含全部组，按原始载荷计引用则恒 nil，T9 钉住）。
+    var exitGroup: ProxyGroup? {
+        let referenced = Set(groups.flatMap { $0.nodes.map(\.id) })
+        return groups.first { $0.type == "Selector" && !referenced.contains($0.id) }
+    }
+
+    /// 顶部卡形态选择（D13）：仅当无出口组且链式解析成功才走链式形态。
+    /// WHY 先判 exitGroup == nil：exitChain() 缺省起点已是 exitGroup——出口组存在时
+    /// 其 now 指向嵌套组同样解析出链，沿用 if let chain 会让「exitGroup.now→Auto」
+    /// 误走链式，与方案甲相反（有出口组恒单节点形态，owner 徽标/组名明示归属）。
+    var usesChainForm: Bool { exitGroup == nil && exitChain() != nil }
+
+    /// 顶部卡呈现（批⑮ U1-d）：真实出口的尾节点名/延迟/归属组（owner）。
+    /// 起点 = exitGroup ?? activeGroup（方案甲的出口归属；回退形态回落正在查看的组）。
+    /// 起点 now 是普通节点（链 nil）→ tail=起点.now、owner=起点、delay=该节点在
+    /// 起点 nodes 里的延迟；now 是嵌套组（链非 nil）→ tail=链尾、owner=链上最深层
+    /// 裁决组（names 自尾向前的首个组 id，D4——一层时即该嵌套组，Proxy→中间组→Auto
+    /// →节点 时为 Auto）；groups 空 → 全 nil（卡片显示「—」）。
+    var exitPresentation: (tailName: String?, tailDelay: Int?, owner: ProxyGroup?) {
+        guard let start = exitGroup ?? activeGroup else { return (nil, nil, nil) }
+        if let chain = exitChain(from: start) {
+            let ownerID = chain.names.reversed().first { name in
+                groups.contains { $0.id == name }
+            }
+            let owner = groups.first { $0.id == ownerID }
+            return (chain.names.last, chain.tailDelay, owner)
+        }
+        let tail = start.currentNode
+        let tailDelay = tail.flatMap { name in start.nodes.first { $0.name == name }?.delay }
+        return (tail, tailDelay, start)
     }
 
     /// 链式解析：当前节点是嵌套组时沿 now 逐层下探至尾节点（v0.4.10 方案 B）。
     /// WHY 2026-11-19 用户拍板方案 B：Proxy(Selector).now 可能是嵌套组（如 Auto），
     /// 真实链路 组A→Auto→香港节点；旧卡片在嵌套态显示「Auto [组] —」末端信息缺失。
-    /// 返回 names（首位为当前组名，其后自 activeGroup.currentNode 起依次为链上
-    /// 嵌套组名与尾节点名）与 tailDelay（尾节点延迟毫秒；链尾仍是组=深度截断/环、
-    /// 或全局查无该节点延迟记录时为 nil）。当前节点是普通节点时返回 nil（卡片维持
-    /// 单节点形态）。组名入链上限 3、尾节点另计（names 至多 4）+ names.contains
-    /// 防环（code-reviewer P3：注释精度修正），保证有界终止。
-    func exitChain() -> (names: [String], tailDelay: Int?)? {
-        guard let group = activeGroup, let start = group.currentNode,
+    /// 返回 names（首位为起点组名，其后自 currentNode 起依次为链上嵌套组名与尾节点
+    /// 名）与 tailDelay（尾节点延迟毫秒；链尾仍是组=深度截断/环、或全局查无该节点
+    /// 延迟记录时为 nil）。当前节点是普通节点时返回 nil（卡片维持单节点形态）。
+    /// 批⑮ U1-d：起点参数化——缺省 = 出口组 ?? 正在查看的组（回退形态与现状同；
+    /// 下探体组无关，参数化复用）。组名入链上限 3、尾节点另计（names 至多 4）+
+    /// names.contains 防环（code-reviewer P3：注释精度修正），保证有界终止。
+    func exitChain(from group: ProxyGroup? = nil) -> (names: [String], tailDelay: Int?)? {
+        guard let group = group ?? exitGroup ?? activeGroup, let start = group.currentNode,
               groups.contains(where: { $0.id == start }) else { return nil }
         var names = [group.name]
         var current = start
@@ -426,6 +463,9 @@ final class PanelModel: ObservableObject {
     /// 切换节点：PUT 成功后本地乐观更新（内核失败不更新，重拉修正）。
     func selectNode(_ node: String) async {
         guard let group = activeGroup, let bridge else { return }
+        // 批⑮ U1-c：信息伪节点（机场账户信息，非代理节点）不可选——视图层已转纯
+        // 展示态，模型侧再拦一道防其他调用路径直达内核（select 指向无效服务器无意义）
+        guard group.nodes.first(where: { $0.name == node })?.isInfo != true else { return }
         // 批⑫ c6（C8）：点已选中节点短路——不再 spawn CLI、排队 mutation.lock、刷新。
         guard node != group.currentNode else { return }
         do {
@@ -574,6 +614,7 @@ final class PanelModel: ObservableObject {
                     }
                     return ProxyGroup.Node(id: node, name: node, delay: proxies.proxies[node]?.lastDelay,
                                            isGroup: proxies.proxies[node]?.isGroup ?? false,
+                                           isInfo: NodeKind.isInfoPseudo(node),
                                            flag: flag)
                 }
                 return ProxyGroup(
@@ -581,6 +622,10 @@ final class PanelModel: ObservableObject {
                     name: name,
                     type: entry.type,
                     nodes: nodes.enumerated().sorted { a, b in
+                        // 批⑮ U1-b：嵌套组置顶——「自动模式入口」（Auto 等嵌套组）通常
+                        // 无 history，旧比较器落「未测排尾」桶被排到列表末尾，违反
+                        // "选中项可见"（D7）；组优先于节点，其后沿用延迟升序
+                        if a.element.isGroup != b.element.isGroup { return a.element.isGroup }
                         switch (a.element.delay, b.element.delay) {
                         case let (x?, y?): return x != y ? x < y : a.offset < b.offset
                         case (.some, nil): return true // 有延迟在前

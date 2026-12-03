@@ -129,7 +129,8 @@ enum CountryFlag {
     }
 
     /// 流量单位两字码表（v0.4.2）：仅收 GB 系——其余两字码无"数字+码"单位语义，不入表防扩大误伤面
-    private static let trafficUnits: Set<String> = ["GB", "MB", "KB", "TB", "PB"]
+    /// 批⑮ 起 internal（原 private）：NodeKindTests 逐单位钉住 NodeKind 数值语境单位表与本表对齐（T15）
+    static let trafficUnits: Set<String> = ["GB", "MB", "KB", "TB", "PB"]
 
     /// ③ 英文：两字码整 token（禁子串）→ 城市名精确大小写子串（取舍见类型注释）
     private static func englishFlag(in nodeName: String) -> String? {

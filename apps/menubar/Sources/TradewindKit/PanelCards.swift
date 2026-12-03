@@ -4,6 +4,10 @@ import SwiftUI
 /// v0.4.10 链式展示（方案 B，2026-11-19 用户拍板）：当前节点是嵌套组时沿 now 下探，
 /// 完整呈现 组A [组] → Auto → 🇭🇰尾节点 + 尾节点延迟——旧嵌套组口径「Auto [组] —」
 /// 末端信息缺失，废止；当前节点为普通节点时维持单节点形态（v0.4.4 口径）。
+/// 批⑮ U1-d 方案甲（2026-12-03 用户拍板）：有顶层 Selector 出口组（exitGroup）时
+/// 顶部恒按真实出口渲染（exitPresentation，行尾徽标/组名取 owner 归属组），不再
+/// 跟随正在查看的组；无出口组才回落上述链式形态（D5/D14，回退路径显示语义零变化）。
+/// 不变量：顶部卡是只读投影，动作恒作用于正在查看的组（activeGroup）。
 struct CurrentNodeCard: View {
     @ObservedObject var model: PanelModel
     @Environment(\.colorScheme) private var scheme
@@ -11,41 +15,74 @@ struct CurrentNodeCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                if let chain = nodeChain {
+                if model.usesChainForm, let chain = nodeChain {
+                    // 回退形态（D14）：无出口组时整体维持现状链式行——行尾徽标/组名
+                    // 仍取正在查看的组（activeGroup），显示语义零变化
                     chainView(chain)
-                } else if let name = currentNodeName {
-                    // v0.4.4：当前节点名是组 id（嵌套组）时不渲染旗帜——组无旗帜语义
-                    // （🌐 误导），名称后「组」徽标标明类型（metacubexd 同类信息位）；
-                    // v0.4.10 起嵌套组态改走链式分支，此处仅承接普通节点
-                    if !isNestedGroup(name, in: model.groups) {
-                        Text(CountryFlag.flag(for: name))
-                            .font(.system(size: 16)) // 旗帜 16pt（M3-plan §3.2）
+                    delayBadge(chain.tailDelay)
+                    Spacer()
+                    // 模式徽标（v0.4.16）：自动/手动/已固定三态（判定见 ProxyGroup.modeBadge）
+                    if let badge = activeGroup?.modeBadge {
+                        Text(badge)
+                            .font(.system(size: 10, weight: .medium))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(.quaternary))
+                            .foregroundStyle(Theme.secondary(scheme))
+                            .layoutPriority(1)
                     }
-                    Text(name)
-                        .font(.system(size: 14, weight: .semibold))
-                    if isNestedGroup(name, in: model.groups) {
-                        BadgeView(text: "组")
-                    }
+                    // 组名展示形态（v0.4.15 与 chips 同口径：icon+demo 中文名）；"当前组"
+                    // 前缀语义由位置表达（M3-plan §3.2）
+                    Text(currentGroupName ?? "—")
+                        .font(.system(size: Theme.fontSizeSub))
+                        .foregroundStyle(Theme.muted(scheme))
+                        .layoutPriority(1)
                 } else {
-                    Text("—")
-                        .font(.system(size: 14, weight: .semibold))
+                    // 单节点形态（批⑮ U1-d 方案甲）：读真实出口呈现（exitPresentation），
+                    // 行尾归属（徽标+组名）明示 owner；不放 Spacer（U1-a，见下）
+                    let presentation = model.exitPresentation
+                    if let name = presentation.tailName {
+                        // v0.4.4：节点名是组 id（嵌套组）时不渲染旗帜——组无旗帜语义
+                        // （🌐 误导），名称后「组」徽标标明类型（metacubexd 同类信息位）
+                        if !isNestedGroup(name, in: model.groups) {
+                            Text(CountryFlag.flag(for: name))
+                                .font(.system(size: 16)) // 旗帜 16pt（M3-plan §3.2）
+                        }
+                        Text(name)
+                            .font(.system(size: 14, weight: .semibold))
+                            // U1-a 布局加固：名称吃满剩余宽度（无 Spacer）——348px 面板
+                            // 里三级链固定元素曾把尾节点挤成「P… → A… → 🇸🇬 新…」（demo 实测）
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .truncationMode(.tail)
+                            .help(name)
+                        if isNestedGroup(name, in: model.groups) {
+                            BadgeView(text: "组")
+                        }
+                        delayBadge(presentation.tailDelay)
+                        // 行尾固定元素先占位不被挤成「…」（U1-a）
+                        if let badge = presentation.owner?.modeBadge {
+                            Text(badge)
+                                .font(.system(size: 10, weight: .medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(.quaternary))
+                                .foregroundStyle(Theme.secondary(scheme))
+                                .layoutPriority(1)
+                        }
+                        if let owner = presentation.owner {
+                            Text(owner.display.icon.isEmpty
+                                 ? owner.display.name
+                                 : "\(owner.display.icon) \(owner.display.name)")
+                                .font(.system(size: Theme.fontSizeSub))
+                                .foregroundStyle(Theme.muted(scheme))
+                                .layoutPriority(1)
+                        }
+                    } else {
+                        Text("—")
+                            .font(.system(size: 14, weight: .semibold))
+                        delayBadge(nil)
+                    }
                 }
-                delayBadge
-                Spacer()
-                // 模式徽标（v0.4.16）：自动/手动/已固定三态（判定见 ProxyGroup.modeBadge）
-                if let badge = activeGroup?.modeBadge {
-                    Text(badge)
-                        .font(.system(size: 10, weight: .medium))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(.quaternary))
-                        .foregroundStyle(Theme.secondary(scheme))
-                }
-                // 组名展示形态（v0.4.15 与 chips 同口径：icon+demo 中文名）；"当前组"
-                // 前缀语义由位置表达（M3-plan §3.2）
-                Text(currentGroupName ?? "—")
-                    .font(.system(size: Theme.fontSizeSub))
-                    .foregroundStyle(Theme.muted(scheme))
             }
             .lineLimit(1) // 整行截断（现口径）
             HStack {
@@ -88,19 +125,14 @@ struct CurrentNodeCard: View {
         }
     }
 
-    /// 徽标延迟源：链式态取尾节点延迟（v0.4.10），单节点态取 currentNodeDelay。
-    /// WHY 不用 map/?? 链：Optional.map 嵌套 Int?? 会令 nil 尾延迟误回落到
-    /// currentNodeDelay，须显式分流保证链式态严格以 tailDelay 为准
-    private var badgeDelay: Int? {
-        guard let chain = nodeChain else { return model.currentNodeDelay }
-        return chain.tailDelay
-    }
-
     /// 延迟徽标：按延迟色阶着色（底色 16% + 字色同源，LatencyColor.scale 四档，
     /// 无记录显示"—"灰）。WHY 偏离 demo：demo .ms-chip 为固定绿，但 316ms 绿徽标
-    /// 语义误导——用户 2026-11-19 拍板改延迟色阶（记验收偏差 #2，批①.5 §3.6）
-    @ViewBuilder private var delayBadge: some View {
-        if let delay = badgeDelay {
+    /// 语义误导——用户 2026-11-19 拍板改延迟色阶（记验收偏差 #2，批①.5 §3.6）。
+    /// 批⑮ 改为接收延迟参数（U1-d）：链式行传 chain.tailDelay、单节点行传
+    /// exitPresentation.tailDelay——原 badgeDelay 的 else 臂依赖已删除的
+    /// currentNodeDelay（D12），延迟源随所在行的数据走，不再单独派生
+    @ViewBuilder private func delayBadge(_ delay: Int?) -> some View {
+        if let delay {
             let color = LatencyColor.scale(delay, scheme: scheme)
             Text("\(delay) ms")
                 .font(.system(size: Theme.fontSizeSub, weight: .semibold))
@@ -121,14 +153,13 @@ struct CurrentNodeCard: View {
         model.groups.first { $0.id == model.activeGroupID } ?? model.groups.first
     }
 
-    private var currentNodeName: String? { activeGroup?.currentNode }
     /// 组名位用真名+类型图标展示形态（批⑩ U-1，见 ProxyGroup.display——v0.4.15 的
     /// 中文别名映射已退役）；选中/语义仍按 id（原名），展示只影响显示。
     private var currentGroupName: String? {
         guard let g = activeGroup else { return nil }
         return g.display.icon.isEmpty ? g.display.name : "\(g.display.icon) \(g.display.name)"
     }
-    /// 链式解析数据路径（视图不自行下探，模型可单测）
+    /// 链式解析数据路径（视图不自行下探，模型可单测）；批⑮ 起仅回退形态消费
     private var nodeChain: (names: [String], tailDelay: Int?)? { model.exitChain() }
 
     private var modeBinding: Binding<String> {
@@ -413,12 +444,13 @@ private struct NodeList: View {
         ForEach(group?.nodes ?? []) { node in
             // §13.2 c3：URLTest 组行不可点（内核按延迟自动切换）；其余组
             // （Selector/Fallback 等）默认可点，selectable 缺省 true 零回归。
+            // 批⑮ U1-c：信息伪节点行同样转纯展示态（机场账户信息，select 无意义）。
             // onSelect 显式标签且置于 selectable 前（memberwise 形参序）：
             // 尾闭包落在 selectable 之后属 backward matching deprecated 警告
             NodeRow(node: node,
                     selected: node.name == group?.currentNode,
                     onSelect: { Task { await model.selectNode(node.name) } },
-                    selectable: group?.type != "URLTest")
+                    selectable: group?.type != "URLTest" && !node.isInfo)
         }
     }
 }
@@ -429,6 +461,7 @@ private struct NodeRow: View {
     let onSelect: () -> Void
     /// 可点性（§13.2 c3）：URLTest 组传 false → 纯展示态（内核按延迟自动切换，
     /// 误点击 PUT 固定会"永不自动切换"）；Fallback 组维持可点现状（有意裁剪，§13.3）。
+    /// 批⑮ U1-c：信息伪节点行（isInfo）同样不可点——模型侧 selectNode 另有 guard 兜底。
     /// WHY var：带默认值 `let` 被排除出合成 memberwise init，调用点传 selectable:
     /// false 直接编译失败（M3-plan §13.2 c3 评审 P1 语言级约束）
     var selectable = true
@@ -461,12 +494,25 @@ private struct NodeRow: View {
         }
     }
 
-    /// 行内容两形态共用（padding 一并归 content，行高/内容语义完全一致）
-    private var content: some View {
+    /// 行内容两形态共用（padding 一并归 content，行高/内容语义完全一致）。
+    /// 批⑮ U1-c：伪节点行灰显、延迟点隐藏、名称后 ℹ️ 徽标 + 悬浮提示；
+    /// 旗帜口径不变（仍走构建期预计算值/🌐 兜底）。WHY 包一层：.help 无 nilable
+    /// 变体，用 @ViewBuilder 条件挂接，非伪节点行零变化
+    @ViewBuilder private var content: some View {
+        if node.isInfo {
+            rowContent.help("机场账户信息（非代理节点）")
+        } else {
+            rowContent
+        }
+    }
+
+    private var rowContent: some View {
         HStack(spacing: 9) {
-            Circle()
-                .fill(LatencyColor.scale(node.delay, scheme: scheme))
-                .frame(width: 8, height: 8)
+            if !node.isInfo {
+                Circle()
+                    .fill(LatencyColor.scale(node.delay, scheme: scheme))
+                    .frame(width: 8, height: 8)
+            }
             // WHY v0.4.4：嵌套组不渲染旗帜——CountryFlag 对组名无语义（🌐 误导），
             // 「组」徽标标明类型（metacubexd 同类信息位）；2026-11-19 拍板
             // Auto（url-test）组自身形态保留现状，本批只做组成员识别
@@ -478,15 +524,20 @@ private struct NodeRow: View {
             Text(node.name)
                 .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
                 .lineLimit(1)
-                .foregroundStyle(Color.primary)
+                .foregroundStyle(node.isInfo ? Theme.muted(scheme) : Color.primary)
             if node.isGroup {
                 BadgeView(text: "组")
             }
+            if node.isInfo {
+                BadgeView(text: "ℹ️")
+            }
             Spacer()
-            Text(node.delay.map { "\($0) ms" } ?? "—")
-                .font(.system(size: 11.5))
-                .monospacedDigit()
-                .foregroundStyle(.tertiary)
+            if !node.isInfo {
+                Text(node.delay.map { "\($0) ms" } ?? "—")
+                    .font(.system(size: 11.5))
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
+            }
             Image(systemName: "checkmark")
                 .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(Theme.brand(scheme))

@@ -51,6 +51,16 @@ final class StubURLProtocol: URLProtocol {
     }}
     """
 
+    /// 防环 fixture（v0.4.10 ③ 引入；批⑮ T10b 复用为「无出口组」回退形态样本：
+    /// 两 Selector 互引 → exitGroup nil）
+    private nonisolated static let cyclicJSON = """
+    {"proxies":{
+      "组X":{"name":"组X","type":"Selector","now":"组Y","all":["组Y"]},
+      "组Y":{"name":"组Y","type":"Selector","now":"组X","all":["组X"]},
+      "HK-1":{"name":"HK-1","type":"Socks5","history":[{"delay":42}]}
+    }}
+    """
+
     private func makeModel(_ replies: [FakeRunner.Reply]) -> PanelModel {
         PanelModel(bridge: CoreBridge(runner: FakeRunner(replies)), session: StubURLProtocol.install())
     }
@@ -64,11 +74,26 @@ final class StubURLProtocol: URLProtocol {
         #expect(model.activeGroupID == "Auto")
         let groupA = model.groups.first { $0.id == "组A" }!
         #expect(groupA.currentNode == "HK-1")
-        // v0.4.15：节点按实测延迟升序（HK-1 42 → JP-1 180 → US-1/Auto 未测排尾，
-        // 同延迟保持内核稳定序）；currentNode 仍按名匹配 ✓ 不受排序影响
-        #expect(groupA.nodes.map(\.name) == ["HK-1", "JP-1", "US-1", "Auto"])
-        #expect(groupA.nodes[0].delay == 42)
-        #expect(groupA.nodes[2].delay == nil)
+        // 批⑮ U1-b：嵌套组置顶（D7）——「自动模式入口」是用户主动切换的语义位，
+        // 无 history 排尾违反"选中项可见"；其后沿用延迟升序（HK-1 42 → JP-1 180 →
+        // US-1 未测排尾）；currentNode 仍按名匹配 ✓ 不受排序影响
+        #expect(groupA.nodes.map(\.name) == ["Auto", "HK-1", "JP-1", "US-1"])
+        // 置顶使下标漂移，延迟断言改按名取（HK-1 42）；US-1 未测排尾
+        #expect(groupA.nodes.first { $0.name == "HK-1" }?.delay == 42)
+        #expect(groupA.nodes.last?.name == "US-1")
+        #expect(groupA.nodes.last?.delay == nil)
+    }
+
+    /// 批⑮ T14：嵌套组置顶锁点——Auto（URLTest 嵌套组，无 history）置顶，其后
+    /// HK-1(42)/JP-1(180)/US-1(nil 未测排尾)；旧实现（无 isGroup 主键）会把 Auto 排尾
+    @Test func nestedGroupPinnedTopWithNodesSortedByDelay() async {
+        StubURLProtocol.handler = { _ in (200, Self.proxiesJSON) }
+        let model = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        await model.refresh()
+        let groupA = model.groups.first { $0.id == "组A" }!
+        #expect(groupA.nodes.first?.isGroup == true) // Auto 置顶
+        #expect(groupA.nodes.map(\.name) == ["Auto", "HK-1", "JP-1", "US-1"])
+        #expect(groupA.nodes.map(\.delay) == [nil, 42, 180, nil])
     }
 
     /// v0.4.15：延迟动态排序锁点——内核序故意乱序（300/100/100/未测），
@@ -325,30 +350,34 @@ final class StubURLProtocol: URLProtocol {
         #expect(calls.contains(["delay", "Auto"])) // 测速作用于 activeGroup（字典序首个=Auto）
     }
 
-    // MARK: 当前节点卡数据路径（M3-plan §3.2）
+    // MARK: 当前节点卡数据路径（M3-plan §3.2；批⑮ U1-d 起顶部卡读出口归属）
 
-    @Test func currentNodeDelayResolvesFromMatchedNode() async {
-        // 徽标取 activeGroup.nodes 中 currentNode 匹配项的 delay（activeGroup=Auto current HK-1 → 42）
+    /// 批⑮ T19③ 承接用例：顶部延迟解析自出口组（组A.now=HK-1 → 42）。
+    /// 旧 currentNodeDelayResolvesFromMatchedNode（正在查看组口径）随 currentNodeDelay
+    /// 删除（D12），延迟源由 exitPresentation.tailDelay 取代
+    @Test func exitPresentationTailDelayResolvesFromMatchedNode() async {
         StubURLProtocol.handler = { _ in (200, Self.proxiesJSON) }
         let model = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
         await model.refresh()
-        #expect(model.currentNodeDelay == 42)
+        #expect(model.exitGroup?.id == "组A")
+        #expect(model.exitPresentation.tailDelay == 42)
     }
 
-    @Test func currentNodeDelayNilWithoutLatencyRecord() async {
-        // 当前节点无延迟采样 → nil，卡片显示"—"（灰）。替换目标锚定 Auto 组整段前缀
-        // （code-reviewer P3：组A 与 Auto 的 now 同值，全局替换会双双命中——曾致断言
-        // 经"US-1 非成员查找失败"而非本意的"成员在列但 history 空"路径通过）。
-        // activeGroup 为字典序首组 Auto，now→US-1（在 Auto.all 内、history 空）
+    /// 批⑮ T19③ 承接用例：出口组 now 指向"成员在列但 history 空"的节点 → tailDelay
+    /// nil（卡片显示"—"灰）。替换目标锚定组A整段前缀（code-reviewer P3：组A 与 Auto
+    /// 的 now 同值，全局替换会双双命中——曾致断言经"US-1 非成员查找失败"而非本意的
+    /// "成员在列但 history 空"路径通过）。旧 currentNodeDelayNilWithoutLatencyRecord
+    /// 随 currentNodeDelay 删除（D12）
+    @Test func exitPresentationTailDelayNilWithoutLatencyRecord() async {
         let noDelay = Self.proxiesJSON.replacingOccurrences(
-            of: "\"Auto\":{\"name\":\"Auto\",\"type\":\"URLTest\",\"now\":\"HK-1\"",
-            with: "\"Auto\":{\"name\":\"Auto\",\"type\":\"URLTest\",\"now\":\"US-1\""
+            of: "\"组A\":{\"name\":\"组A\",\"type\":\"Selector\",\"now\":\"HK-1\"",
+            with: "\"组A\":{\"name\":\"组A\",\"type\":\"Selector\",\"now\":\"US-1\""
         )
         StubURLProtocol.handler = { _ in (200, noDelay) }
         let model = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
         await model.refresh()
-        #expect(model.groups[0].currentNode == "US-1")
-        #expect(model.currentNodeDelay == nil)
+        #expect(model.groups.first { $0.id == "组A" }?.currentNode == "US-1")
+        #expect(model.exitPresentation.tailDelay == nil)
     }
 
     @Test func flagDataPathResolvesCurrentNodeName() async {
@@ -389,26 +418,22 @@ final class StubURLProtocol: URLProtocol {
         #expect(chain.tailDelay == 42) // 尾节点 HK-1 的延迟采样
     }
 
-    /// ② 普通直选组（now=普通节点）→ nil：卡片维持单节点形态
+    /// ② 普通直选组（now=普通节点）→ nil：卡片维持单节点形态。
+    /// 批⑮：exitChain() 缺省起点已是出口组（组A.now=HK-1 普通节点）→ 仍 nil
     @Test func exitChainNilWhenCurrentNodeIsPlainNode() async {
         StubURLProtocol.handler = { _ in (200, Self.proxiesJSON) }
         let model = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
         await model.refresh()
         model.activeGroupID = "组B" // URLTest 组但 now=JP-1（普通节点）
         #expect(model.exitChain() == nil)
-        #expect(model.currentNodeDelay == 180) // 单节点延迟口径不受链式解析影响
+        // 批⑮ 方案甲（T19②）：顶部跟随出口组 组A→HK-1（42），不再跟随正在查看的
+        // 组B→JP-1（180）——旧断言 currentNodeDelay == 180 随 D12 删除
+        #expect(model.exitPresentation.tailDelay == 42)
     }
 
     /// ③ 防环：组X.now=组Y、组Y.now=组X 互指 → names 封顶（≤3）、有界终止不死循环
     @Test func exitChainBreaksReferenceCycleWithBoundedDepth() async throws {
-        let cyclic = """
-        {"proxies":{
-          "组X":{"name":"组X","type":"Selector","now":"组Y","all":["组Y"]},
-          "组Y":{"name":"组Y","type":"Selector","now":"组X","all":["组X"]},
-          "HK-1":{"name":"HK-1","type":"Socks5","history":[{"delay":42}]}
-        }}
-        """
-        StubURLProtocol.handler = { _ in (200, cyclic) }
+        StubURLProtocol.handler = { _ in (200, Self.cyclicJSON) }
         let model = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
         await model.refresh()
         model.activeGroupID = "组X"
@@ -416,6 +441,203 @@ final class StubURLProtocol: URLProtocol {
         #expect((chain.names.count) <= 3) // 深度封顶
         #expect(chain.names.first == "组X") // 首位恒为当前组名
         #expect(chain.tailDelay == nil) // 链尾仍是组：无尾节点延迟语义
+    }
+
+    // MARK: 批⑮ U1-d 顶部按出口归属渲染（方案甲）+ U1-b 嵌套组置顶 + U1-c 信息伪节点
+
+    /// T9：出口组 = 未被 groups 内任何组引用的顶层 Selector（顺序取首）。
+    /// 变体①：GLOBAL 带 all（贴近真机）仍为 组A——「被引用」只数 groups 成员，
+    /// GLOBAL 已被 refreshGroups 剔除、其 all 不参与（若按原始载荷计引用则恒 nil）；
+    /// 变体②：两 Selector 互引（组A↔Auto）→ 无未被引用者 → nil（回退形态）
+    @Test func exitGroupIsUnreferencedSelector() async {
+        StubURLProtocol.handler = { _ in (200, Self.proxiesJSON) }
+        let model = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        await model.refresh()
+        #expect(model.exitGroup?.id == "组A")
+
+        let withGlobalAll = Self.proxiesJSON.replacingOccurrences(
+            of: "\"GLOBAL\":{\"name\":\"GLOBAL\",\"type\":\"Selector\",\"now\":\"组A\"}",
+            with: "\"GLOBAL\":{\"name\":\"GLOBAL\",\"type\":\"Selector\",\"now\":\"组A\","
+                + "\"all\":[\"组A\",\"Auto\",\"HK-1\",\"JP-1\",\"US-1\"]}"
+        )
+        StubURLProtocol.handler = { _ in (200, withGlobalAll) }
+        let globalModel = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        await globalModel.refresh()
+        #expect(globalModel.exitGroup?.id == "组A") // GLOBAL.all 引用不计入
+
+        let mutual = Self.proxiesJSON.replacingOccurrences(
+            of: "\"Auto\":{\"name\":\"Auto\",\"type\":\"URLTest\",\"now\":\"HK-1\",\"all\":[\"HK-1\",\"JP-1\",\"US-1\"]}",
+            with: "\"Auto\":{\"name\":\"Auto\",\"type\":\"Selector\",\"now\":\"HK-1\",\"all\":[\"组A\"]}"
+        )
+        StubURLProtocol.handler = { _ in (200, mutual) }
+        let mutualModel = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        await mutualModel.refresh()
+        #expect(mutualModel.exitGroup == nil) // 组A↔Auto 互引：无未被引用的顶层 Selector
+    }
+
+    /// T10：无顶层 Selector（组A 改 URLTest）→ exitGroup nil，顶部回落正在查看的组
+    /// （owner = activeGroup）；usesChainForm 与现状链式判定同臂（无链即单节点）
+    @Test func exitGroupNilFallsBackToActiveGroup() async {
+        let noSelector = Self.proxiesJSON.replacingOccurrences(
+            of: "\"组A\":{\"name\":\"组A\",\"type\":\"Selector\",\"now\":\"HK-1\"",
+            with: "\"组A\":{\"name\":\"组A\",\"type\":\"URLTest\",\"now\":\"HK-1\""
+        )
+        StubURLProtocol.handler = { _ in (200, noSelector) }
+        let model = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        await model.refresh()
+        #expect(model.exitGroup == nil)
+        #expect(model.exitPresentation.owner?.id == model.activeGroupID)
+        #expect(model.usesChainForm == (model.exitChain() != nil)) // 形态判定与链式口径一致
+    }
+
+    /// T10b（D13）：usesChainForm 仅在无出口组时为真——出口组存在恒单节点形态
+    /// （方案甲），即使出口组 now 指向嵌套组（exitChain() 能解析出链也不走链式）
+    @Test func usesChainFormOnlyWithoutExitGroup() async {
+        let nested = Self.proxiesJSON.replacingOccurrences(
+            of: "\"组A\":{\"name\":\"组A\",\"type\":\"Selector\",\"now\":\"HK-1\"",
+            with: "\"组A\":{\"name\":\"组A\",\"type\":\"Selector\",\"now\":\"Auto\""
+        )
+        StubURLProtocol.handler = { _ in (200, nested) }
+        let model = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        await model.refresh()
+        model.activeGroupID = "组A"
+        #expect(model.exitGroup?.id == "组A")
+        #expect(model.usesChainForm == false) // 有出口组：恒单节点形态
+        #expect(model.exitPresentation.tailName == "HK-1")
+
+        StubURLProtocol.handler = { _ in (200, Self.cyclicJSON) }
+        let cyclicModel = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        await cyclicModel.refresh()
+        cyclicModel.activeGroupID = "组X"
+        #expect(cyclicModel.exitGroup == nil) // 两 Selector 互引 → 无出口组
+        #expect(cyclicModel.usesChainForm == true) // 回退形态：链式行
+    }
+
+    /// T11：出口落嵌套组 → owner=该嵌套组（Auto 为 URLTest 且未固定 → 徽标「自动」，
+    /// 展示名含「Auto」——截图一「显示 Auto 自动代理」语义）
+    @Test func exitPresentationOwnerIsNestedGroupWhenNowIsGroup() async {
+        let nested = Self.proxiesJSON.replacingOccurrences(
+            of: "\"组A\":{\"name\":\"组A\",\"type\":\"Selector\",\"now\":\"HK-1\"",
+            with: "\"组A\":{\"name\":\"组A\",\"type\":\"Selector\",\"now\":\"Auto\""
+        )
+        StubURLProtocol.handler = { _ in (200, nested) }
+        let model = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        await model.refresh()
+        let presentation = model.exitPresentation
+        #expect(presentation.tailName == "HK-1")
+        #expect(presentation.owner?.id == "Auto")
+        #expect(presentation.owner?.modeBadge == "自动")
+        let displayName = presentation.owner.map {
+            $0.display.icon.isEmpty ? $0.display.name : "\($0.display.icon) \($0.display.name)"
+        }
+        #expect(displayName?.contains("Auto") == true)
+    }
+
+    /// T12：出口组直选普通节点 → owner=出口组本身（Selector now=节点 → 徽标「手动」）
+    @Test func exitPresentationOwnerIsExitGroupWhenNowIsNode() async {
+        let toJP = Self.proxiesJSON.replacingOccurrences(
+            of: "\"组A\":{\"name\":\"组A\",\"type\":\"Selector\",\"now\":\"HK-1\"",
+            with: "\"组A\":{\"name\":\"组A\",\"type\":\"Selector\",\"now\":\"JP-1\""
+        )
+        StubURLProtocol.handler = { _ in (200, toJP) }
+        let model = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        await model.refresh()
+        let presentation = model.exitPresentation
+        #expect(presentation.tailName == "JP-1")
+        #expect(presentation.tailDelay == 180)
+        #expect(presentation.owner?.id == "组A")
+        #expect(presentation.owner?.modeBadge == "手动")
+    }
+
+    /// T12b（D4）：组A→组B(Selector)→Auto→HK-1 → owner=最深层裁决组 Auto（非中间组 组B）
+    @Test func exitPresentationOwnerIsDeepestGroup() async {
+        let deep = """
+        {"proxies":{
+          "GLOBAL":{"name":"GLOBAL","type":"Selector","now":"组A"},
+          "组A":{"name":"组A","type":"Selector","now":"组B","all":["组B"]},
+          "组B":{"name":"组B","type":"Selector","now":"Auto","all":["Auto"]},
+          "Auto":{"name":"Auto","type":"URLTest","now":"HK-1","all":["HK-1","JP-1","US-1"]},
+          "HK-1":{"name":"HK-1","type":"Socks5","history":[{"delay":42}]},
+          "JP-1":{"name":"JP-1","type":"Socks5","history":[{"delay":180}]},
+          "US-1":{"name":"US-1","type":"Socks5","history":[]}
+        }}
+        """
+        StubURLProtocol.handler = { _ in (200, deep) }
+        let model = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        await model.refresh()
+        let presentation = model.exitPresentation
+        #expect(presentation.tailName == "HK-1")
+        #expect(presentation.tailDelay == 42)
+        #expect(presentation.owner?.id == "Auto") // 最深层裁决组，非中间组 组B
+        #expect(presentation.owner?.modeBadge == "自动")
+    }
+
+    /// T13：exitChain(from:) 起点参数化——显式传组即从该组起跳；缺省 = 出口组 ??
+    /// 正在查看的组（组A.now=Auto 时无参调用与显式传出口组同链）
+    @Test func exitChainFromGroupParameterized() async throws {
+        StubURLProtocol.handler = { _ in (200, Self.proxiesJSON) }
+        let model = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        await model.refresh()
+        // 组B.now=JP-1 普通节点 → 从组B 起跳无链
+        #expect(model.exitChain(from: model.groups.first { $0.id == "组B" }) == nil)
+
+        let nestedB = Self.proxiesJSON.replacingOccurrences(
+            of: "\"组B\":{\"name\":\"组B\",\"type\":\"URLTest\",\"now\":\"JP-1\"",
+            with: "\"组B\":{\"name\":\"组B\",\"type\":\"URLTest\",\"now\":\"Auto\""
+        )
+        StubURLProtocol.handler = { _ in (200, nestedB) }
+        let nestedBModel = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        await nestedBModel.refresh()
+        let chain = try #require(nestedBModel.exitChain(from: nestedBModel.groups.first { $0.id == "组B" }))
+        #expect(chain.names == ["组B", "Auto", "HK-1"]) // 以显式起点组B 开头
+        #expect(chain.tailDelay == 42)
+
+        // 缺省起点 = exitGroup ?? activeGroup：与显式传出口组同链
+        let nestedA = Self.proxiesJSON.replacingOccurrences(
+            of: "\"组A\":{\"name\":\"组A\",\"type\":\"Selector\",\"now\":\"HK-1\"",
+            with: "\"组A\":{\"name\":\"组A\",\"type\":\"Selector\",\"now\":\"Auto\""
+        )
+        StubURLProtocol.handler = { _ in (200, nestedA) }
+        let nestedAModel = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        await nestedAModel.refresh()
+        #expect(nestedAModel.exitChain()?.names == ["组A", "Auto", "HK-1"])
+        #expect(nestedAModel.exitChain(from: nestedAModel.exitGroup)?.names
+                == nestedAModel.exitChain()?.names)
+    }
+
+    /// T16：refreshGroups 构建期标记信息伪节点（isInfo），普通节点 false。
+    /// 伪节点入组A.all（真机样本「到期时间 … 剩余流量 … GB」）
+    @Test func refreshGroupsMarksInfoPseudoNodes() async {
+        let infoNode = "到期时间 2029-07-02, 剩余流量 98.70 GB"
+        let withInfo = Self.proxiesJSON.replacingOccurrences(
+            of: "\"all\":[\"HK-1\",\"JP-1\",\"US-1\",\"Auto\"]}",
+            with: "\"all\":[\"HK-1\",\"JP-1\",\"US-1\",\"Auto\",\"\(infoNode)\"]},"
+                + "\"\(infoNode)\":{\"name\":\"\(infoNode)\",\"type\":\"Socks5\",\"history\":[]}"
+        )
+        StubURLProtocol.handler = { _ in (200, withInfo) }
+        let model = makeModel([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        await model.refresh()
+        let groupA = model.groups.first { $0.id == "组A" }!
+        #expect(groupA.nodes.first { $0.name == infoNode }?.isInfo == true)
+        #expect(groupA.nodes.first { $0.name == "HK-1" }?.isInfo == false)
+    }
+
+    /// T17：对 isInfo 伪节点调 selectNode → 模型侧 guard 拦截，bridge 零调用
+    ///（脚本仅初始 status 一条应答，任何多余调用都会暴露）
+    @Test func selectNodeIgnoresInfoPseudoNode() async {
+        let infoNode = "到期时间 2029-07-02, 剩余流量 98.70 GB"
+        let withInfo = Self.proxiesJSON.replacingOccurrences(
+            of: "\"all\":[\"HK-1\",\"JP-1\",\"US-1\",\"Auto\"]}",
+            with: "\"all\":[\"HK-1\",\"JP-1\",\"US-1\",\"Auto\",\"\(infoNode)\"]},"
+                + "\"\(infoNode)\":{\"name\":\"\(infoNode)\",\"type\":\"Socks5\",\"history\":[]}"
+        )
+        StubURLProtocol.handler = { _ in (200, withInfo) }
+        let fake = FakeRunner([FakeRunner.Reply(output: Self.statusWithPanel, exitCode: 0)])
+        let model = PanelModel(bridge: CoreBridge(runner: fake), session: StubURLProtocol.install())
+        await model.refresh()
+        model.activeGroupID = "组A"
+        await model.selectNode(infoNode)
+        #expect(fake.calls == [["status", "--json"]]) // 零 select 调用
     }
 
     // MARK: v0.4.7 乐观更新（方案 B）：动作发起即翻转 UI，权威值落地/失败后清除
