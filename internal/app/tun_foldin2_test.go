@@ -155,12 +155,15 @@ func TestTunOnStillRollsBackWhenServiceUnreachable(t *testing.T) {
 // --- b. tun reinstall 在 TUN 开启期间重收敛会话 ---
 
 // TestTunReinstallReconvergesTunSession TUN 开启 × reinstall → 安装验证通过后
-// stopStart → spawnStart → waitServiceCore；不写 settings、不碰 sysproxy。
+// stopStart → spawnStart → waitServiceCore；不写 settings；本用例的 stopStart 桩
+// 不清 applied → 批⑯ G2 的尾部意图恢复走 sysProxyOnWith 的 applied 早退、零
+// networksetup 调用。用户侧零服务 stop——停核随 root 脚本的 bootout 发生在授权
+// 之后（批⑯ G1）。
 func TestTunReinstallReconvergesTunSession(t *testing.T) {
 	home := paths.Home(stubSocketDir(t))
 	seedTunOnHome(t, home)
 	seedFakeCore(t, home)      // 生成脚本要算内核摘要（批⑥b §4.5）
-	writeAppliedState(t, home) // 切换前 applied=true：重收敛不得触碰系统代理
+	writeAppliedState(t, home) // 切换前 applied=true：早退判定依赖它
 	env, svc, log, _, fake := newLoggedTunEnv(t)
 	settingsBefore, err := os.ReadFile(home.SettingsFile())
 	if err != nil {
@@ -174,14 +177,14 @@ func TestTunReinstallReconvergesTunSession(t *testing.T) {
 		t.Fatalf("call sequence = %q, want stopStart,spawnStart,waitServiceCore", seq)
 	}
 	if len(fake.calls) != 0 {
-		t.Fatalf("networksetup calls = %v, want zero (re-convergence never touches sysproxy)", fake.calls)
+		t.Fatalf("networksetup calls = %v, want zero (restore early-returns on applied=true)", fake.calls)
 	}
 	settingsAfter, err := os.ReadFile(home.SettingsFile())
 	if err != nil || string(settingsAfter) != string(settingsBefore) {
 		t.Fatalf("settings.yaml must not be rewritten (err = %v)", err)
 	}
-	if svc.stopCount() < 1 {
-		t.Fatal("reinstall must still stop the managed root core before replacing the service")
+	if svc.stopCount() != 0 {
+		t.Fatal("reinstall must not stop the service on the user side; the root core is stopped by bootout inside the elevated script (after authorization)")
 	}
 }
 

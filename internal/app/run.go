@@ -220,9 +220,19 @@ func postHandshake(ctx context.Context, home paths.Home, mgr *core.Manager, tunP
 		gwPort = 0
 	}
 	st.GatewayPort = gwPort
-	if !opts.ApplySysProxy {
-		st.SysProxy.Applied = false
-	}
+	// 批⑯ G3：!ApplySysProxy 分支不再强制写 applied=false（D4）。cleanupResidues
+	// （:96，先于一切启动步骤）已把 applied=true 的残留还原并清零——无并发恢复时
+	// 这里保留现值即空操作；强制清零唯一能改写的是并发编排刚恢复的意图：CLI 的
+	// 恢复与新守护的 postHandshake 都要取 mutation lock，CLI 先抢到 → 恢复成功置
+	// true → 守护随后取锁、LoadState、强制写回 false → 系统代理实际开着而 state
+	// 说关 → 此后关停不再还原（代理指向死端口，M1「最大陷阱」）、下次用户态 start
+	// 还会把自身的 127.0.0.1 当原值快照。保留现值：两种次序都收敛（F7）。
+	// 边界（评审 P3）：以上「两种次序都收敛」以双方取到锁为前提——本函数经
+	// acquireDaemonLockWarn 取锁，取锁失败时按既有硬策略无锁继续 Load→SaveState
+	// （run.go 顶部 acquireDaemonLockWarn 注释），仍可能整体写回旧 st 覆盖并发写入
+	// ——此为该既有策略的固有面（cleanupResidues/fullShutdown 同理），触发条件是
+	// CLI 持锁跑 networksetup 期间守护等锁满 35s；本批不改该策略，仅登记。
+	// opts.ApplySysProxy == true 分支不改：applySysProxy 自己管理 applied。
 	if err := store.SaveState(home, st); err != nil {
 		if lock != nil {
 			lock.Release()

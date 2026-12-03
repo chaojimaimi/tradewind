@@ -550,18 +550,6 @@ func TestTunInstallIdempotentNoOp(t *testing.T) {
 	}
 }
 
-// TestTunUninstallStopsServiceFirst uninstall 前先服务 stop（停 root core 语义）。
-func TestTunUninstallStopsServiceFirst(t *testing.T) {
-	home := paths.Home(stubSocketDir(t))
-	env, svc, _, _, _ := newTunTestEnv(t)
-	if err := tunUninstallWith(home, env); err != nil {
-		t.Fatalf("tunUninstallWith: %v", err)
-	}
-	if svc.stopCount() != 1 {
-		t.Fatalf("service stops = %d, want exactly 1 (stop before uninstall)", svc.stopCount())
-	}
-}
-
 // TestShQuoteEscapesSingleQuote 单引号转义（含单引号用户名的路径）。
 func TestShQuoteEscapesSingleQuote(t *testing.T) {
 	got := shQuote(`/Users/o'brien/data`)

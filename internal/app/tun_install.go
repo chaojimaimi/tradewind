@@ -18,18 +18,31 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/chaojimaimi/tradewind/internal/paths"
-	"github.com/chaojimaimi/tradewind/internal/store"
 )
 
 // tunElevateTimeout 提权执行的有界等待：弹窗等待含用户输入 + 安装脚本执行自测与
 // helper install，超时明确报错不无限挂起。
 const tunElevateTimeout = 120 * time.Second
+
+// errElevateCanceled 取消弹窗哨兵（elevatedRunError 取消臂改返回它；文案不变）：
+// 兜底凭 errors.Is 识别「脚本一行未执行」的取消臂、零动作透传（批⑯ D2）。
+var errElevateCanceled = errors.New("app: 已取消管理员授权弹窗，未执行任何更改")
+
+// errElevateTimeout 提权超时哨兵：elevatedRunError 超时臂以 %w 包裹它返回——对外
+// 文案逐字不变，但可被 errors.Is 识别（批⑯ D9 在超时臂插入孤儿脚本等待）。
+// 两个哨兵的前缀形态刻意不同：取消臂裸返回哨兵（故 errElevateCanceled 自带
+// `app: `），超时臂经 `app: %w` 包裹（故不带）——改任一臂的包裹方式须同步另一个，
+// 否则对外文案会出现双重前缀或丢前缀。
+var errElevateTimeout = errors.New("提权执行超时")
+
+// tunOrphanGrace 提权超时后、探针之前的等待（批⑯ D9：runElevatedScript 超时只杀
+// osascript，root 脚本进程不随之中止；先让它收敛再探针。变量缝：单测缩短）。
+var tunOrphanGrace = 15 * time.Second
 
 // TunInstall 编排 `tradewind tun install`（幂等）：已装且 helper 与 root 内核副本
 // 均与当前一致 → no-op；否则生成脚本 → 提权执行 → 安装验证。root（sudo）运行直接
@@ -40,18 +53,20 @@ func TunInstall(home paths.Home) error {
 }
 
 // TunReinstall 编排 `tradewind tun reinstall`（R4 陈旧修复）：强制重拷 helper + 内核
-// root 副本 + helper install + bootstrap（重装前服务 stop 收敛 root core，失败仅
-// 警告——bootout/bootstrap 由 helper install 幂等处理）。root（sudo）运行直接拒绝
-// （批⑬ C1 守卫）。TUN 开启期间，安装验证通过后把会话重收敛回来（见
-// tunReconvergeTunSession）。
+// root 副本 + helper install + bootstrap（批⑯ G1：停核随 root 脚本 `helper install`
+// 内的 `launchctl bootout` 发生在授权之后——弹窗等待期间核保持在线，取消弹窗 =
+// 零改动；旧服务收 SIGTERM 在自己 Run 的 ctx.Done 分支优雅停核，见 D1/F3）。root
+// （sudo）运行直接拒绝（批⑬ C1 守卫）。TUN 开启期间，安装验证通过后把会话重收敛
+// 回来（见 tunReconvergeTunSession）。
 func TunReinstall(home paths.Home) error {
 	return tunInstallWith(home, productionTunEnv(home), true)
 }
 
-// TunUninstall 编排 `tradewind tun uninstall`：服务 stop（先停 root core）→ 提权
-// bootout + 清 plist/日志/锚文件/遗留 helper/各候选三文件。锚与遗留残留都不在 →
-// no-op；只有遗留残留（失败安装留下的 root 属主 helper、没有 service.json）同样
-// 走提权清理（卸载是收敛手段，必须永远可用）。
+// TunUninstall 编排 `tradewind tun uninstall`：提权 bootout + 清 plist/日志/锚文件/
+// 遗留 helper/各候选三文件（批⑯ D3：与 reinstall 同型——用户侧 pre-stop 已删，停核
+// 随脚本第一步的 `launchctl bootout` 发生在授权之后，取消弹窗 = 零改动）。锚与遗留
+// 残留都不在 → no-op；只有遗留残留（失败安装留下的 root 属主 helper、没有
+// service.json）同样走提权清理（卸载是收敛手段，必须永远可用）。
 func TunUninstall(home paths.Home) error {
 	return tunUninstallWith(home, productionTunEnv(home))
 }
@@ -63,7 +78,7 @@ func TunUninstall(home paths.Home) error {
 var tunRunningAsRoot = func() bool { return os.Getuid() == 0 }
 
 func tunInstallWith(home paths.Home, env tunEnv, force bool) error {
-	// 批⑬ C1 root 守卫（先于 no-op 判定与 pre-stop——不触任何缝隙）：sudo 下
+	// 批⑬ C1 root 守卫（先于 no-op 判定与提权弹窗——不触任何缝隙）：sudo 下
 	// uid=0 直通脚本生成 DATA_UID=0，helper install 必然 usage 失败，且 root CLI
 	// 连 broker 被 peer-uid 白名单拒（2026-12-02 真机事故起源）。
 	if tunRunningAsRoot() {
@@ -102,29 +117,33 @@ func tunInstallWith(home paths.Home, env tunEnv, force bool) error {
 		dataDir: home.String(),
 		dataUID: os.Getuid(),
 	}, installScriptLayout(candidates))
-	// pre-stop（批⑮ G1-b 下移）：从这里才开始停 root core。候选过滤/摘要计算/脚本
-	// 生成（全部只读纯函数）在旧位置已把核停掉而提权未必发生——下移零代价消除三个
-	// 提权前丢核点；弹窗等待（最长 120s）是挪位置消不掉的主暴露面，由 G1-c 兜底
-	// 覆盖。preStopped 必须「确实尝试过 且 成功」（F8）：锚缺失时 tunStopCoreForward
-	// 不发请求也返回 nil，单看 err==nil 会把「没停过」误当「停过」→ 多余的恢复重启。
-	preStopped := false
-	if force && env.serviceAnchorExists() {
-		if err := tunStopCoreForward(env); err != nil {
-			fmt.Printf("warning: pre-reinstall service stop skipped (%v)\n", err)
-		} else {
-			preStopped = true
+	// 批⑯ G1：不再有用户侧 pre-stop——弹窗等待（最长 120s）期间核保持在线；停核随
+	// root 脚本 `helper install` 的 `launchctl bootout` 发生在授权之后（D1/F3：旧服务
+	// 收 SIGTERM 在自己 Run 的 ctx.Done 分支优雅停核并删 core.pid，服务持有自己的
+	// 子进程句柄，pid 复用面为零）。取消弹窗 = 脚本一行未执行 = 核/代理/守护全部
+	// 原样；授权后失败欠恢复的场景由 recoverTunAfterFailedReinstall 按状态判据兜底。
+	//
+	// 兜底只接 reinstall（force）：force=false 的调用点是 `tun on` 锁段一内的 preflight
+	// 安装（tunPreflightOn → 锚缺失才装）——那时本就没有可保护的会话，失败不欠恢复；
+	// 且在该锁内重收敛会在持 mutation lock 时 stopStart，复发批⑭ 消除的 H1 锁序反转
+	// （批⑯ 域审 P1：批⑮的 preStopped 门对 force=false 恒 false，换成 TunEnabled 判据
+	// 后这条路径才暴露）。CLI `tun install` 同理不兜底（批⑮ 语义不变）。
+	recoverOnFailure := func(err error) error {
+		if !force {
+			return err
 		}
+		return recoverTunAfterFailedReinstall(home, env, err)
 	}
 	if err := tunRunElevated(env, script); err != nil {
-		// 提权失败（2026-12-03 真机事故：弹窗未获批准）= 已停核且安装未做 → 兜底拉回
-		return recoverTunAfterFailedReinstall(home, env, preStopped, err)
+		// 提权失败（2026-12-03 真机事故：弹窗未获批准）→ 兜底按状态判据分流
+		return recoverOnFailure(err)
 	}
 	// 安装验证（真机 fold-in）：提权成功 ≠ 服务可用——helper 被 SIGKILL 时脚本
 	// 未必以非零退出告终，故以"服务 status 可达"为安装成功的判据。
 	if err := env.waitForServiceReady(); err != nil {
-		// 验证失败同样已停核，同一兜底；重收敛失败点不接（D9）：其错误已自带 `tun on`
-		// 指引，再兜一次是同一逻辑重试且使调用序列翻倍。
-		return recoverTunAfterFailedReinstall(home, env, preStopped, err)
+		// 验证失败同样接同一兜底（按状态判据分流）；重收敛失败点不接（批⑮ D9）：
+		// 其错误已自带 `tun on` 指引，再兜一次是同一逻辑重试且使调用序列翻倍。
+		return recoverOnFailure(err)
 	}
 	fmt.Println("tun: privileged service installed")
 	// 只有 reinstall 重收敛：`tun on` 的前置安装（force=false）自身随后就会走
@@ -138,116 +157,16 @@ func tunInstallWith(home paths.Home, env tunEnv, force bool) error {
 	return nil
 }
 
-// recoverTunAfterFailedReinstall 批⑮ G1 reinstall 失败兜底：pre-stop 已停 root core
-// 之后 reinstall 失败（提权被拒/超时、安装验证失败）→ 尽力拉回 TUN 会话，不再以
-// 「静默断网 + state 漂移」收场（2026-12-03 真机事故闭环）。!preStopped（确实没停
-// 过核）→ 不欠恢复，透传 cause；settings 未开 TUN（无会话可恢复）或读失败（不臆测
-// 意图）→ 同样透传。恢复走 tunReconvergeTunSession（D10）：不经 `tun on` 的陈旧
-// 闸门（helper 陈旧正是 reinstall 主场景）、不嵌套完整编排；reconverge 批⑭已去锁
-// 无持久化写点，本函数又在锁外调用，无嵌套。恢复成功仍返回非 nil（未完成是事实），
-// 失败合并两个错误（reconverge 的错误自带 `tun on` 指引）。
-func recoverTunAfterFailedReinstall(home paths.Home, env tunEnv, preStopped bool, cause error) error {
-	if !preStopped {
-		return cause
-	}
-	settings, err := store.LoadSettings(home)
-	if err != nil || !settings.TunEnabled {
-		return cause
-	}
-	fmt.Printf("warning: reinstall 未完成（%v）；正在恢复 TUN 会话…\n", cause)
-	if err := tunReconvergeTunSession(home, env); err != nil {
-		return fmt.Errorf("app: reinstall 未完成，TUN 会话恢复失败（root core 已停，网络可能中断）: %w；%v", cause, err)
-	}
-	return fmt.Errorf("app: reinstall 未完成，TUN 会话已自动恢复（可重试 `tradewind tun reinstall`）: %w", cause)
-}
-
-// tunReconvergeTunSession 重装后的 TUN 会话重收敛（真机 fold-in 2）：helper install
-// 会 bootout 旧 daemon，root core 随之停下，而 start 进程的健康轮询只通知不自愈
-// ——TUN 开启期间重装后会话就此断掉。settings 说 TUN 开 → 复用既有缝隙
-// stopStart → spawnStart → waitServiceCore 把会话拉回来（不写 settings、不碰
-// sysproxy）；未开启 → 无动作。任一步失败 → 报错并给出恢复指引。
-//
-// 批⑬ C2：stopStart 失败不再立即放弃。2026-12-02 真机事故里旧 start（pid 53971）
-// 被 SIGTERM 后 20s 窗口超时报错，实际数秒后自行退出、单独 `tun on` 即恢复——
-// 超时 ≠ 存活，指引 `tun off && tun on` 过重多绕一步。现改为复检（D2：不嗅探
-// 错误类型，超时/拒杀/损坏 pidfile 走同一「读 pidfile → 垂死窗口轮询 → 判定」）：
-// 已退则留痕继续收敛，仍阻塞才报错。窗口复用 tunDyingWindow（D5）；判据用 pid
-// 存活而非 tunDyingWait 的「pidfile 消失」信号（D7：旧 start 被硬杀且 pidfile
-// 残留时后者会误判仍存活而放弃收敛）。不自动 fallback `tun on`（批⑬ D1）：失败
-// 走显式指引而非嵌套完整编排（原「已持锁嵌套会撞锁」的理由随批⑭ c1-e 去锁失效，
-// D1 裁决本身不变）。
-//
-// 批⑭ c1-e（D4）：整体去锁——本函数无持久化写点（不写 settings/state），spawn+
-// waitReady 45s 轮询不该持锁；且批⑬ 版本持锁调 stopStart，与 start 侧关停序列取
-// 同一把锁构成锁序反转（同 tun on/off 的 H1，批⑭ F4）。与并发切换编排的交错靠
-// 调用方幂等判定兜底（stopStart 失败复检已由批⑬ C2 覆盖）。
-func tunReconvergeTunSession(home paths.Home, env tunEnv) error {
-	settings, err := store.LoadSettings(home)
-	if err != nil {
-		return err
-	}
-	if !settings.TunEnabled {
-		return nil
-	}
-	const guidance = "请执行 `tradewind tun on` 恢复会话"
-	if err := env.stopStart(home); err != nil {
-		pid, blocking, readErr := oldStartStillBlocking(home, env)
-		switch {
-		case readErr != nil:
-			// 读错误 fail-safe：不因读失败盲继续，视同旧 start 仍持 flock
-			return fmt.Errorf("app: 重装后重收敛 TUN 会话失败（停止旧 start）: %v；pidfile 读取失败（%v），视同旧 start 仍在运行；%s", err, readErr, guidance)
-		case blocking:
-			return fmt.Errorf("app: 重装后重收敛 TUN 会话失败（停止旧 start）: %v；旧 start（pid %d，或 pid 已被复用）仍未退出；%s", err, pid, guidance)
-		}
-		// 留痕（自愈/收编路径必须留日志——静默继续会掩盖事故形态）：带上 stopStart
-		// 的原始失败原因（超时/拒杀/损坏 pidfile 是事后取证的唯一线索）。
-		if pid > 0 {
-			fmt.Printf("tun: old-start stop failed (%v); re-check: old start (pid %d) exited, continuing re-convergence\n", err, pid)
-		} else {
-			fmt.Printf("tun: old-start stop failed (%v); re-check: old start exited (pidfile missing or unparseable), continuing re-convergence\n", err)
-		}
-	}
-	if err := env.spawnStart(); err != nil {
-		return fmt.Errorf("app: 重装后重收敛 TUN 会话失败（拉起 start）: %v；%s", err, guidance)
-	}
-	if _, err := tunWaitReady(context.Background(), home, env, true); err != nil {
-		return fmt.Errorf("app: 重装后重收敛 TUN 会话失败（TUN core 未就绪）: %v；%s", err, guidance)
-	}
-	fmt.Println("tun: TUN session re-converged after reinstall")
-	return nil
-}
-
-// oldStartStillBlocking 批⑬ C2 重收敛复检（只读）：读 pidfile → 可解析 pid →
-// env.waitPidExit 在 tunDyingWindow 内轮询其退出。返回 pid（pidfile 消失/不可解析
-// 为 0）、旧 start 是否仍阻塞、pidfile 读错误（非 ErrNotExist 的 IO 错误——
-// fail-safe 归阻塞臂，由调用方报出，不因读失败盲继续）。损坏 pidfile 视同无运行
-// 实例（与 StopW 同语义）；不删 pidfile、不发信号、不持第二把锁（F12）——stale
-// pidfile 由 spawnStart 的 LockPIDFile（死进程 flock 必已释放 + truncate 重写）
-// 自然收敛（D3）。
-func oldStartStillBlocking(home paths.Home, env tunEnv) (pid int, stillUp bool, readErr error) {
-	data, err := os.ReadFile(home.PIDFile())
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, false, nil
-	}
-	if err != nil {
-		return 0, true, err
-	}
-	pid, err = strconv.Atoi(strings.TrimSpace(string(data)))
-	if err != nil || pid <= 0 {
-		return 0, false, nil
-	}
-	return pid, !env.waitPidExit(pid, tunDyingWindow), nil
-}
-
 func tunUninstallWith(home paths.Home, env tunEnv) error {
 	anchor := env.serviceAnchorExists()
 	if !anchor && !env.legacyResidueExists() {
 		fmt.Println("tun: service is not installed; nothing to do")
 		return nil
 	}
-	if err := tunStopCoreForward(env); err != nil {
-		fmt.Printf("warning: pre-uninstall service stop skipped (%v)\n", err)
-	}
+	// 批⑯ G1/D3：同型 pre-stop 一并删除——uninstall 同样在授权弹窗之前停核、取消
+	// 即断网（§7.17① 的教训是同型模式要穷举调用点）；脚本第一步就是
+	// `launchctl bootout`（tun_script.go），停核语义与 reinstall 完全对称地移入
+	// 授权之后。取消弹窗 = 零改动。
 	if err := tunRunElevated(env, tunUninstallScript()); err != nil {
 		return err
 	}
@@ -362,13 +281,15 @@ func runElevatedScript(source string) error {
 }
 
 // elevatedRunError 组装提权失败诊断（纯函数）：三分类——「用户取消弹窗」（osascript
-// 以 -128 报 User canceled）／「超时」／「脚本执行失败」（带输出摘要）。
+// 以 -128 报 User canceled，返回 errElevateCanceled 哨兵）／「超时」（返回以 %w
+// 包裹 errElevateTimeout 的错误，对外文案不变、可被 errors.Is 识别）／「脚本执行
+// 失败」（带输出摘要）。
 func elevatedRunError(ctxErr error, stdout, stderr string, runErr error) error {
 	switch {
 	case strings.Contains(stderr, "(-128)"):
-		return errors.New("app: 已取消管理员授权弹窗，未执行任何更改")
+		return errElevateCanceled
 	case ctxErr != nil:
-		return fmt.Errorf("app: 提权执行超时（%s 内弹窗未响应或脚本未结束）", tunElevateTimeout)
+		return fmt.Errorf("app: %w（%s 内弹窗未响应或脚本未结束）", errElevateTimeout, tunElevateTimeout)
 	default:
 		return fmt.Errorf("app: 提权脚本执行失败（%v）；脚本输出:\n%s", runErr, elevatedOutputSnippet(stdout, stderr))
 	}
