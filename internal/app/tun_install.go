@@ -78,11 +78,6 @@ func tunInstallWith(home paths.Home, env tunEnv, force bool) error {
 	if err != nil {
 		return fmt.Errorf("app: resolve executable: %w", err)
 	}
-	if force && env.serviceAnchorExists() {
-		if err := tunStopCoreForward(env); err != nil {
-			fmt.Printf("warning: pre-reinstall service stop skipped (%v)\n", err)
-		}
-	}
 	// 候选过滤（review P2）：祖先目录用户/admin 可写的候选不进脚本——那种目录下
 	// 执行目录可被整个换成符号链接。一个都不剩 → 说明原因，不生成脚本。
 	candidates, err := env.safeExecDirCandidates()
@@ -107,13 +102,29 @@ func tunInstallWith(home paths.Home, env tunEnv, force bool) error {
 		dataDir: home.String(),
 		dataUID: os.Getuid(),
 	}, installScriptLayout(candidates))
+	// pre-stop（批⑮ G1-b 下移）：从这里才开始停 root core。候选过滤/摘要计算/脚本
+	// 生成（全部只读纯函数）在旧位置已把核停掉而提权未必发生——下移零代价消除三个
+	// 提权前丢核点；弹窗等待（最长 120s）是挪位置消不掉的主暴露面，由 G1-c 兜底
+	// 覆盖。preStopped 必须「确实尝试过 且 成功」（F8）：锚缺失时 tunStopCoreForward
+	// 不发请求也返回 nil，单看 err==nil 会把「没停过」误当「停过」→ 多余的恢复重启。
+	preStopped := false
+	if force && env.serviceAnchorExists() {
+		if err := tunStopCoreForward(env); err != nil {
+			fmt.Printf("warning: pre-reinstall service stop skipped (%v)\n", err)
+		} else {
+			preStopped = true
+		}
+	}
 	if err := tunRunElevated(env, script); err != nil {
-		return err
+		// 提权失败（2026-12-03 真机事故：弹窗未获批准）= 已停核且安装未做 → 兜底拉回
+		return recoverTunAfterFailedReinstall(home, env, preStopped, err)
 	}
 	// 安装验证（真机 fold-in）：提权成功 ≠ 服务可用——helper 被 SIGKILL 时脚本
 	// 未必以非零退出告终，故以"服务 status 可达"为安装成功的判据。
 	if err := env.waitForServiceReady(); err != nil {
-		return err
+		// 验证失败同样已停核，同一兜底；重收敛失败点不接（D9）：其错误已自带 `tun on`
+		// 指引，再兜一次是同一逻辑重试且使调用序列翻倍。
+		return recoverTunAfterFailedReinstall(home, env, preStopped, err)
 	}
 	fmt.Println("tun: privileged service installed")
 	// 只有 reinstall 重收敛：`tun on` 的前置安装（force=false）自身随后就会走
@@ -125,6 +136,29 @@ func tunInstallWith(home paths.Home, env tunEnv, force bool) error {
 		}
 	}
 	return nil
+}
+
+// recoverTunAfterFailedReinstall 批⑮ G1 reinstall 失败兜底：pre-stop 已停 root core
+// 之后 reinstall 失败（提权被拒/超时、安装验证失败）→ 尽力拉回 TUN 会话，不再以
+// 「静默断网 + state 漂移」收场（2026-12-03 真机事故闭环）。!preStopped（确实没停
+// 过核）→ 不欠恢复，透传 cause；settings 未开 TUN（无会话可恢复）或读失败（不臆测
+// 意图）→ 同样透传。恢复走 tunReconvergeTunSession（D10）：不经 `tun on` 的陈旧
+// 闸门（helper 陈旧正是 reinstall 主场景）、不嵌套完整编排；reconverge 批⑭已去锁
+// 无持久化写点，本函数又在锁外调用，无嵌套。恢复成功仍返回非 nil（未完成是事实），
+// 失败合并两个错误（reconverge 的错误自带 `tun on` 指引）。
+func recoverTunAfterFailedReinstall(home paths.Home, env tunEnv, preStopped bool, cause error) error {
+	if !preStopped {
+		return cause
+	}
+	settings, err := store.LoadSettings(home)
+	if err != nil || !settings.TunEnabled {
+		return cause
+	}
+	fmt.Printf("warning: reinstall 未完成（%v）；正在恢复 TUN 会话…\n", cause)
+	if err := tunReconvergeTunSession(home, env); err != nil {
+		return fmt.Errorf("app: reinstall 未完成，TUN 会话恢复失败（root core 已停，网络可能中断）: %w；%v", cause, err)
+	}
+	return fmt.Errorf("app: reinstall 未完成，TUN 会话已自动恢复（可重试 `tradewind tun reinstall`）: %w", cause)
 }
 
 // tunReconvergeTunSession 重装后的 TUN 会话重收敛（真机 fold-in 2）：helper install

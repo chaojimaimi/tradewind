@@ -230,39 +230,6 @@ func TestTunReinstallReconvergeFailureGivesGuidance(t *testing.T) {
 	}
 }
 
-// TestTunReinstallSkipsReconvergeWhenInstallFails 提权失败或安装验证失败 → 不重收敛。
-func TestTunReinstallSkipsReconvergeWhenInstallFails(t *testing.T) {
-	cases := []struct {
-		name    string
-		arrange func(*tunEnv)
-		want    string
-	}{
-		{"elevation fails", func(env *tunEnv) {
-			env.elevate = func(string) error { return errors.New("app: 提权脚本执行失败（exit status 1）") }
-		}, "提权脚本执行失败"},
-		{"install verification fails", func(env *tunEnv) {
-			env.waitForServiceReady = func() error { return errors.New("app: 特权服务安装后 12s 内不可达") }
-		}, "不可达"},
-	}
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			home := paths.Home(stubSocketDir(t))
-			seedTunOnHome(t, home)
-			seedFakeCore(t, home) // 生成脚本要算内核摘要（批⑥b §4.5）
-			env, _, log, spawns, _ := newLoggedTunEnv(t)
-			c.arrange(&env)
-
-			err := tunInstallWith(home, env, true)
-			if err == nil || !strings.Contains(err.Error(), c.want) {
-				t.Fatalf("err = %v, want it to carry %q", err, c.want)
-			}
-			if seq := log.sequence(); seq != "" || *spawns != 0 {
-				t.Fatalf("no session call expected when the install itself failed: sequence = %q spawns = %d", seq, *spawns)
-			}
-		})
-	}
-}
-
 // TestTunInstallNonForceDoesNotReconverge 重收敛只属于 reinstall：非 force 的
 // `tun install`（含 `tun on` 的前置安装——它随后自己走 converge）不重收敛。
 func TestTunInstallNonForceDoesNotReconverge(t *testing.T) {

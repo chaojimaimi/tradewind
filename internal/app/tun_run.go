@@ -350,7 +350,7 @@ func tunStatusLines(home paths.Home) ([]string, error) {
 	if !serviceConfigInstalled() {
 		lines = append(lines, tunNotInstalledLine())
 	} else {
-		lines = append(lines, tunServiceStatusLine()...)
+		lines = append(lines, tunServiceStatusLine(home)...)
 		lines = append(lines, tunBinaryStatusLines(home)...)
 	}
 	// core.sock 健康按当前会话形态探（批⑥b §4.3：TUN 形态即服务的代理入口）
@@ -369,7 +369,9 @@ func tunNotInstalledLine() string {
 	return "service:    not installed（`tradewind tun install` 安装特权服务；`tun on` 会自动安装）"
 }
 
-func tunServiceStatusLine() []string {
+// tunServiceStatusLine 服务状态行（批⑮ G1-e）：「no managed core」且 state 判漂移 →
+// 追加恢复指引。措辞不用「root core 不在」：handleStatus 探针失败也回 PID 0，core 可能仍在。
+func tunServiceStatusLine(home paths.Home) []string {
 	cl, err := tunNewClient(tunStatusTimeout)
 	if err != nil {
 		return []string{"service:    installed (status query failed)"}
@@ -381,5 +383,20 @@ func tunServiceStatusLine() []string {
 	if resp.PID > 0 {
 		return []string{fmt.Sprintf("service:    running, core pid=%d version=%s", resp.PID, resp.Version)}
 	}
-	return []string{"service:    running, no managed core"}
+	lines := []string{"service:    running, no managed core"}
+	if tunStateSaysTunRunning(home) {
+		lines = append(lines, "warning:    TUN 会话不可用（state 为 running 但服务未托管内核）；请执行 `tradewind tun on` 恢复")
+	}
+	return lines
+}
+
+// tunStateSaysTunRunning 判 TUN 会话漂移（批⑮ G1-e）：用 state 不用 settings——
+// Core.Tun/Desired 是「曾有会话在跑」的事实（postHandshake 写、markStopped 清）；
+// `tradewind stop` 后 settings 仍开但 state=stopped 属主动停止；读失败按 false（诊断面降级）。
+func tunStateSaysTunRunning(home paths.Home) bool {
+	st, err := store.LoadState(home)
+	if err != nil {
+		return false
+	}
+	return st.Core.Tun && st.Core.Desired == store.DesiredRunning
 }
