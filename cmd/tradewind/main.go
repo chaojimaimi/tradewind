@@ -16,7 +16,13 @@ import (
 )
 
 func usage() {
-	fmt.Print(`tradewind — personal proxy manager (mihomo control plane)
+	fmt.Print(usageText())
+}
+
+// usageText 完整 usage 文本（纯函数，可单测）：settings set 的键列表运行时取自
+// 白名单（app.SettingsKeys），不手写——手写列表会随白名单增删漂移。
+func usageText() string {
+	return `tradewind — personal proxy manager (mihomo control plane)
 
 Usage:
   tradewind add <url> | --file <path> [--name NAME]   import subscription (validated), becomes current
@@ -32,7 +38,7 @@ Usage:
   tradewind mode [rule|global|direct]                 show or switch outbound mode (hot-applied when running)
   tradewind sysproxy on|off                           runtime system proxy toggle (idempotent; on requires core running)
   tradewind tun on|off|status                         TUN mode via the privileged root service; status for diagnostics
-  tradewind tun install|reinstall                     manage the privileged service (first 'tun on' auto-installs it)
+  tradewind tun install|reinstall                     manage the privileged service (first 'tun on' auto-installs it; reinstall refreshes a stale service)
   tradewind tun uninstall                             remove the privileged helper/daemon — always available
   tradewind list [--json]                             list subscriptions (uid/name/type/updated/traffic/expire)
   tradewind use <UID|NAME>                            switch the current subscription (snapshot + hot reload)
@@ -41,7 +47,7 @@ Usage:
   tradewind subs rename <UID|NAME> <NEW_NAME>         rename a subscription alias
   tradewind settings [get [--json]]                   show app settings (--json single-line for shells)
   tradewind enhance show|set|clear <slot> [--json]    enhance chain slots (global-merge|rules|proxies|groups)
-  tradewind settings set <key> <value>                set mixed_port/gateway_port/panel_enabled/allow_lan/log_retention_days
+  tradewind settings set <key> <value>                set ` + strings.Join(app.SettingsKeys(), "/") + `
   tradewind settings reset                            restore default settings (hot reload + sysproxy retarget)
   tradewind autostart on|off|status [--json]          manage the launchd LaunchAgent (starts on login, crash-restart)
   tradewind panel [--url]                             open metacubexd via the panel gateway (--url prints URL only)
@@ -51,7 +57,7 @@ Usage:
 
 Data directory defaults to ~/Library/Application Support/tradewind,
 override with ` + paths.EnvHome + ` (used by tests and smoke).
-`)
+`
 }
 
 func main() {

@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/chaojimaimi/tradewind/internal/app"
 	"github.com/chaojimaimi/tradewind/internal/paths"
 )
 
@@ -57,5 +59,25 @@ func TestSelfUpdateCorePanelMutex(t *testing.T) {
 	err := cmdSelfUpdate(home, []string{"--core", "--panel"})
 	if err == nil || !strings.Contains(err.Error(), "互斥") {
 		t.Fatalf("err = %v, want mutual-exclusion error", err)
+	}
+}
+
+// TestUsageListsEverySettingsKey usage 的键列表与白名单同源（批⑰ G3）：运行时取自
+// app.SettingsKeys()——白名单增删键而 usage 未同步时在此转红。键字面量是有意的锁；
+// tun install|reinstall 行说明与批⑰ G1 的「拒绝陈旧 / reinstall 刷新」语义一致。
+func TestUsageListsEverySettingsKey(t *testing.T) {
+	wantKeys := []string{"mixed_port", "gateway_port", "panel_enabled", "allow_lan", "log_retention_days", "pac_mode", "bypass_domains", "update_check_enabled"}
+	if got := app.SettingsKeys(); !reflect.DeepEqual(got, wantKeys) {
+		t.Fatalf("app.SettingsKeys() = %v, want %v (whitelist drift must fail here)", got, wantKeys)
+	}
+	text := usageText()
+	wantLine := "tradewind settings set <key> <value>                set " + strings.Join(wantKeys, "/") + "\n"
+	if !strings.Contains(text, wantLine) {
+		t.Fatalf("usage missing the full settings-set line %q", wantLine)
+	}
+	for _, want := range []string{"tradewind tun install|reinstall", "reinstall refreshes a stale service"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("usage missing %q", want)
+		}
 	}
 }
