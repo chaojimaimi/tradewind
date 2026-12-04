@@ -253,10 +253,10 @@ func tunPreflightOn(ctx context.Context, home paths.Home, env tunEnv) error {
 		return tunInstallWith(home, env, false)
 	}
 	if !env.helperMatchesCurrent() {
-		return errors.New("app: 服务二进制已陈旧（self-update 后），请先执行 `tradewind tun reinstall`")
+		return errTunHelperStale
 	}
 	if !env.coreMatchesCurrent(home) {
-		return errors.New("app: 服务内核副本已陈旧（self-update --core 后），请先执行 `tradewind tun reinstall`")
+		return errTunCoreStale
 	}
 	if !env.serviceReachable() {
 		return errors.New("app: 特权服务不可达（未启动或已崩溃），未改动任何状态；请执行 `tradewind tun status` 排查")

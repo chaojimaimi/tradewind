@@ -541,25 +541,6 @@ func TestTunInstallVerificationFailureAbortsTunOn(t *testing.T) {
 	}
 }
 
-// TestTunInstallElevatesWhenCoreCopyStale `tun install` 幂等须两项皆最新：仅 helper
-// 最新、内核副本陈旧 → 仍走提权重装 + 安装验证。
-func TestTunInstallElevatesWhenCoreCopyStale(t *testing.T) {
-	home := paths.Home(stubSocketDir(t))
-	seedFakeCore(t, home) // 生成脚本要算内核摘要（批⑥b §4.5）
-	env, _, _, _, _ := newTunTestEnv(t)
-	env.coreMatchesCurrent = func(paths.Home) bool { return false }
-	elevated, verified := 0, 0
-	env.elevate = func(string) error { elevated++; return nil }
-	env.waitForServiceReady = func() error { verified++; return nil }
-
-	if err := tunInstallWith(home, env, false); err != nil {
-		t.Fatalf("tunInstallWith: %v", err)
-	}
-	if elevated != 1 || verified != 1 {
-		t.Fatalf("stale core copy must trigger reinstall + verification: elevated=%d verified=%d", elevated, verified)
-	}
-}
-
 // TestTunCoreStaleReminder self-update --core 后的提醒：服务锚存在 → 一行 reinstall
 // 提示；未安装 → 静默。
 func TestTunCoreStaleReminder(t *testing.T) {

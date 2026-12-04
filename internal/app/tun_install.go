@@ -40,12 +40,20 @@ var errElevateCanceled = errors.New("app: 已取消管理员授权弹窗，未�
 // 否则对外文案会出现双重前缀或丢前缀。
 var errElevateTimeout = errors.New("提权执行超时")
 
+// errTunHelperStale / errTunCoreStale 已装服务与当前 CLI / 数据目录内核不一致（R4 陈旧检测）。
+// `tun on` 的 preflight 与 `tun install` 的守卫（批⑰ G1）共用：errors.Is 可识别，文案只有一份。
+var (
+	errTunHelperStale = errors.New("app: 服务二进制已陈旧（self-update 后），请先执行 `tradewind tun reinstall`")
+	errTunCoreStale   = errors.New("app: 服务内核副本已陈旧（self-update --core 后），请先执行 `tradewind tun reinstall`")
+)
+
 // tunOrphanGrace 提权超时后、探针之前的等待（批⑯ D9：runElevatedScript 超时只杀
 // osascript，root 脚本进程不随之中止；先让它收敛再探针。变量缝：单测缩短）。
 var tunOrphanGrace = 15 * time.Second
 
 // TunInstall 编排 `tradewind tun install`（幂等）：已装且 helper 与 root 内核副本
-// 均与当前一致 → no-op；否则生成脚本 → 提权执行 → 安装验证。root（sudo）运行直接
+// 均与当前一致 → no-op；已装但任一陈旧 → 拒绝并指引 `tradewind tun reinstall`
+// （批⑰ G1）；未安装 → 生成脚本 → 提权执行 → 安装验证。root（sudo）运行直接
 // 拒绝（批⑬ C1 守卫——DATA_UID=0 的安装必然失败）。本函数在测试中永远经桩
 // elevate，绝不真实提权。
 func TunInstall(home paths.Home) error {
@@ -85,9 +93,8 @@ func tunInstallWith(home paths.Home, env tunEnv, force bool) error {
 		return errors.New("app: 特权服务安装须以普通用户运行（sudo 下会以 uid 0 生成安装脚本，" +
 			"helper install 必然 usage 失败）；请直接运行该命令，CLI 会经 osascript 弹窗自提权")
 	}
-	if !force && env.serviceAnchorExists() && env.helperMatchesCurrent() && env.coreMatchesCurrent(home) {
-		fmt.Println("tun: service already installed and up to date; nothing to do")
-		return nil
+	if !force && env.serviceAnchorExists() {
+		return tunInstalledOutcome(home, env) // 幂等 no-op（nil）或陈旧拒绝（批⑰ G1）
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -154,6 +161,23 @@ func tunInstallWith(home paths.Home, env tunEnv, force bool) error {
 			return err
 		}
 	}
+	return nil
+}
+
+// tunInstalledOutcome 服务已安装时非 force `tun install` 的唯一出路（批⑰ G1）：helper 与 root
+// 内核副本皆与当前一致 → 幂等 no-op；否则拒绝并指引 `tradewind tun reinstall`。
+// WHY 不再「陈旧就照常提权重装」：重装脚本会 bootout 旧服务（停核）再 bootstrap，而收尾的会话
+// 重收敛只属于 reinstall（force 门控——force=false 的另一调用点是 `tun on` 锁段一内锚缺失时的
+// 前置安装，那里不能重收敛，见 tunInstallWith 内注释）——放行的结果是「命令成功、exit 0、
+// TUN 静默死亡」。两项同时陈旧只报 helper：reinstall 一次把两者都换新。
+func tunInstalledOutcome(home paths.Home, env tunEnv) error {
+	if !env.helperMatchesCurrent() {
+		return errTunHelperStale
+	}
+	if !env.coreMatchesCurrent(home) {
+		return errTunCoreStale
+	}
+	fmt.Println("tun: service already installed and up to date; nothing to do")
 	return nil
 }
 

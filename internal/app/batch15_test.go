@@ -360,9 +360,9 @@ func TestTunReinstallNoRecoveryWhenTunOff(t *testing.T) {
 // 会在 `tun on` 持 mutation lock 时走重收敛（stopStart 等旧 start 退出、旧 start 关停
 // 又等同一把锁 = 批⑭ H1 锁序反转复发）。三臂全覆盖：取消、提权失败、验证失败；探针
 // 桩恒红且带记录（会话本就不健康也不触发恢复，任何探测/恢复尝试都会在序列里现形）。
-// helperMatchesCurrent 置 false 破除 no-op 早退（默认 env 三项全真时 force=false
-// 根本走不到提权——只断言序列空会空转假绿，复审 P2），故故障注入点恰触发一次是
-// 每臂的有效性前提。
+// 批⑰ G1 之后非 force 只在锚缺失时才走到提权（锚存在且陈旧 → 拒绝、三项全真 →
+// 幂等 no-op——只断言序列空会空转假绿，复审 P2），故把锚置为不存在，使故障注入
+// 点恰触发一次是每臂的有效性前提。
 func TestTunInstallNonForceNeverRecovers(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -386,7 +386,7 @@ func TestTunInstallNonForceNeverRecovers(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			home, env, svc, log, spawns := arrangeReinstallFail(t)
-			env.helperMatchesCurrent = func() bool { return false }
+			env.serviceAnchorExists = func() bool { return false }
 			env.waitServiceCore = func(context.Context, paths.Home) (int, error) {
 				log.record("waitServiceCore")
 				return 0, errors.New("service reports no managed core")
