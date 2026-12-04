@@ -164,8 +164,9 @@ tradewind tun uninstall   # 卸载特权服务（任何时候可用）
 - `tun install|reinstall|uninstall` 以普通用户运行，CLI 经系统弹窗自提权——**不要加 `sudo`**
   （root 下直接拒绝）。
 - `self-update` / `self-update --core` 之后服务里的 helper / 内核副本会陈旧：`tun status` 显示
-  `stale` 并提示，此时 `tun on` 会被拦——执行 `tradewind tun reinstall`。重装需在授权弹窗点
-  「好」（批准后数秒内断流；取消则零改动）。
+  `stale` 并提示，此时 `tun on` 与 `tun install` 都会被拦——执行 `tradewind tun reinstall`（`tun install`
+  只做首次安装与幂等检查，不重装已安装的服务）。重装需在授权弹窗点「好」（批准后数秒内断流；
+  取消则零改动）。
 - TUN 开启时 `tradewind start`（含开机自启）仍是用户态守护，内核由服务以 root 托管；系统代理
   开关与 TUN 相互独立、可同时开启。
 - `tun on|off` 任一步失败会自动回滚，并以非零退出码如实报告。
@@ -209,8 +210,9 @@ fittingSize 路径下 maxHeight 收缩为 0 致整块不渲染）；延迟徽标
 
 - 壳关闭期间今日流量欠计（mihomo 无聚合端点）。
 - TUN 模式下面向局域网的入站一律不收：`allow_lan` 开启时归一化器拒绝加载，内核不会监听
-  局域网。但经 CLI `settings set allow_lan on` 是先落盘后校验、被拒不回滚——值会留在 on 并
-  拦住之后的 `tun on`，需 `tradewind settings set allow_lan off` 恢复。
+  局域网。TUN 开启期间 `settings set allow_lan on` 会被直接拒绝、不落盘（需要局域网共享请先
+  `tun off`）。若设置里遗留了 `allow_lan: on`（旧版本留下的），`tun on` 会被预检拦住，按提示
+  执行 `tradewind settings set allow_lan off` 即可。
 - URLTest 组在壳内不可手动选点（按延迟自动切换）；经 CLI `select` 或网页面板固定过后，
   `tradewind unpin <GROUP>` 或面板「恢复自动」可解除。
 - 增强链的 Script.js 槽为占位（后续版本）。
