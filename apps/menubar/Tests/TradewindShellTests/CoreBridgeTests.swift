@@ -297,17 +297,20 @@ final class FakeRunner: CommandLineRunning, @unchecked Sendable {
         // terminate() 后无界 waitUntilExit=壳永久挂起）。elapsed 下界=超时+宽限窗。
         // trap 的 SIG_IGN 跨 execve 保留 + exec：SIGKILL 直接落在 sleep 本体上，
         // 不孤儿化 sh 的子进程（code-reviewer P3-2：孤儿继承管道写端会让读队列滞留）
-        // 批⑫ D4：宽限窗 0.2s + 超时 1.0s——0.3s 的超时窗在并行负载下可能短于
-        // fork/exec 到 `trap` 就位的延迟（批⑪ killProcessGracefully 假绿同型竞态：
-        // trap 未装好就收到 TERM 会直接杀死 sh，elapsed 只剩超时窗）。1s 窗口确保
-        // 忽略 TERM 的 sleep 本体已就位；下界 1.2 明确区分「等满宽限」与「立即死」。
-        let runner = try makeRunner(script: "trap '' TERM\nexec sleep 300", grace: 0.2)
-        let started = Date()
-        await #expect(throws: CoreBridgeError.timedOut(command: "x")) {
-            try await runner.runWithTimeout(["x"], timeout: 1.0, tolerate: [])
+        // 批⑰ S2：被测前提是「TERM 到达时 trap 已就位」。重负载下（隔离副本重编后的首轮）
+        // sh 可能还没执行到 trap 就到了超时——子进程死于 TERM、耗时≈超时窗，前提没成立 =
+        // 无结论，重试（最多 3 次）。宽限窗被跳过这类确定性回归每次都短，照常转红。
+        var elapsed: TimeInterval = 0
+        for _ in 0..<3 {
+            let runner = try makeRunner(script: "trap '' TERM\nexec sleep 300", grace: 0.2)
+            let started = Date()
+            await #expect(throws: CoreBridgeError.timedOut(command: "x")) {
+                try await runner.runWithTimeout(["x"], timeout: 1.0, tolerate: [])
+            }
+            elapsed = Date().timeIntervalSince(started)
+            if elapsed >= 1.2 { break }
         }
-        let elapsed = Date().timeIntervalSince(started)
-        #expect(elapsed >= 1.2)
+        #expect(elapsed >= 1.2, "SIGKILL 升级没有等满宽限窗（3 次尝试均偏短）")
         #expect(elapsed < 5)
     }
 

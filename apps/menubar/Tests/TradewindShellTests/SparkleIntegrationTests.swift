@@ -6,8 +6,9 @@ import Testing
 /// AboutPane 按钮接线 + 删除集零死代码审计。
 /// WHY 锁产物而非 build.sh 文本（批⑪ E6/T21）：plist 生成已产物化到 gen-info-plist.sh
 /// （build.sh 与本测试共用同一产物面），测试真跑该脚本到临时文件再 plutil 校验——
-/// heredoc 写坏不再漏网；build.sh 文本断言只留「引用了 gen-info-plist.sh」一处，
-/// 防回退内联。Sparkle 网络/UI 行为不进单测（F11）。
+/// heredoc 写坏不再漏网；build.sh 文本断言锁两个脚本的调用行（行首锚定，注释里的脚本名与
+/// 被注释掉的调用都不算），防回退内联。
+/// Sparkle 网络/UI 行为不进单测（F11）。
 @Suite struct SparkleIntegrationTests {
     /// 仓库根（测试文件位于 <root>/apps/menubar/Tests/TradewindShellTests/）
     private static let repoRoot = URL(fileURLWithPath: #filePath)
@@ -19,24 +20,54 @@ import Testing
 
     // MARK: Info.plist 键锁点（批⑪ E6/T21 产物校验面；batch5 §3.1 注入面语义不变）
 
+    /// 调用行锁点（批⑰ S3）：脚本调用必须独占一行、自行首起（允许缩进）。只做子串匹配时，
+    /// 注释里的脚本名乃至整行被注释掉的调用都能满足锁点——后者调用文本原样保留，正是子串
+    /// 匹配会放过的回退形态。返回命中范围供顺序断言用；未命中返回 nil（由 #require 判红）。
+    private func callLine(_ call: String, in text: String) throws -> Range<String.Index>? {
+        let regex = try NSRegularExpression(
+            pattern: #"(?m)^\s*"# + NSRegularExpression.escapedPattern(for: call))
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = regex.firstMatch(in: text, range: range) else { return nil }
+        return Range(match.range, in: text)
+    }
+
+    /// 锁点自身语义（批⑰ S3）：行首（允许缩进）的调用才算接入；调用文本出现在注释里、或
+    /// 整行调用被注释掉，都不算。
+    @Test func callLineLockIgnoresCommentedOutCalls() throws {
+        let call = #""$DIR/x.sh" --out "$STAGE/Info.plist""#
+        let indented = "\nif true; then\n    " + call + " \\\n  --version 1\nfi\n"
+        #expect(try callLine(call, in: indented) != nil, "缩进的调用行算接入")
+        #expect(try callLine(call, in: "plutil -lint x\n") == nil, "没有调用行")
+        #expect(try callLine(call, in: "# 见 " + call + "\n") == nil, "注释里的调用文本不算接入")
+        #expect(try callLine(call, in: "# " + call + " \\\n  --version 1\n") == nil,
+                "被注释掉的调用行不算接入")
+    }
+
     @Test func buildScriptInjectsSparkleInfoPlistKeys() throws {
         let menubar = Self.repoRoot.appendingPathComponent("apps/menubar")
-        // 防回退内联：build.sh 必须经 gen-info-plist.sh 生成 plist（回退成内联 heredoc
-        // = F18 的「测试锁文本、产物盲区」复活）
         let buildSh = try String(contentsOf: menubar.appendingPathComponent("build.sh"),
                                  encoding: .utf8)
-        #expect(buildSh.contains("gen-info-plist.sh"))
         // 批⑯ B1 防回退锁点：构建机工具链 rpath 清理必须在签名前跑（build.sh 经
         // strip-toolchain-rpath.sh 删 Xcode 工具链 LC_RPATH + 两道闸，F11 XProtect 实录）。
         // WHY 锁调用行而非脚本名：上方注释里也出现了脚本名，只匹配名字时「删调用、
-        // 留注释」的回退不会转红（主代理变异复验 M12 实录）。
+        // 留注释」的回退不会转红（主代理变异复验 M12 实录）。两处锁点都经 callLine
+        // 行首锚定（批⑰ S3）：被注释掉的调用行同样不算接入。
         let stripCall = try #require(
-            buildSh.range(of: #""$DIR/strip-toolchain-rpath.sh" "$STAGE/Contents/MacOS/Tradewind""#),
-            "build.sh 必须经调用行接入 strip-toolchain-rpath.sh（注释里的脚本名不算）")
+            try callLine(#""$DIR/strip-toolchain-rpath.sh" "$STAGE/Contents/MacOS/Tradewind""#, in: buildSh),
+            "build.sh 必须经调用行接入 strip-toolchain-rpath.sh（注释里的脚本名、被注释掉的调用都不算）")
         // 顺序锁点：install_name_tool 改写 Mach-O 会作废签名，清理必须先于首个 codesign。
-        let firstSign = try #require(buildSh.range(of: "codesign --force"))
+        let firstSign = try #require(try callLine("codesign --force", in: buildSh))
         #expect(stripCall.lowerBound < firstSign.lowerBound,
                 "strip-toolchain-rpath.sh 必须先于 codesign 调用")
+        // 批⑰ S3 同型锁点：plist 生成也必须经调用行接入——注释里同样出现了脚本名，
+        // 「删调用、留注释」（回退成内联 heredoc）此前不会转红。
+        let genCall = try #require(
+            try callLine(#""$DIR/gen-info-plist.sh" --out "$STAGE/Contents/Info.plist""#, in: buildSh),
+            "build.sh 必须经调用行接入 gen-info-plist.sh（注释里的脚本名、被注释掉的调用都不算）")
+        // 顺序锁点：Info.plist 必须先于任何 codesign 生成（首个 codesign 是 framework
+        // 签名，早于 app 本体签名），否则签名覆盖不到它。
+        #expect(genCall.lowerBound < firstSign.lowerBound,
+                "gen-info-plist.sh 必须先于 codesign 调用")
 
         // 产物校验：真跑 gen-info-plist.sh 到临时文件（进程外，与 build.sh 同一入口）
         // → plutil -lint → 逐键 plutil -extract raw 断言值。
