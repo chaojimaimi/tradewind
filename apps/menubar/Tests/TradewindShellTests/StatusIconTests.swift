@@ -158,6 +158,61 @@ import Testing
         #expect(isProxyDotGreen(try pixelColor(of: active, x: 15, y: 15)))
         #expect(isUpdateBadgeAmber(try pixelColor(of: active, x: 15, y: 3)))
     }
+
+    // MARK: 批⑰ S1 状态栏项刷新决策提纯（Presentation）
+
+    /// pending → 右上琥珀徽标 + tooltip 追加语 + 运行态不淡化（三值同源一次决策）。
+    @Test func presentationPendingPaintsBadgeAndAppendsTooltip() throws {
+        let presentation = StatusIcon.presentation(
+            state: .active, scheme: .light, intake: .systemProxy, appUpdatePending: true)
+        let image = try #require(presentation.image)
+        #expect(isUpdateBadgeAmber(try pixelColor(of: image, x: 15, y: 3)))
+        #expect(presentation.tooltip == "Tradewind · 运行中（系统代理已开启） · 有新版本可用")
+        #expect(presentation.alpha == 1)
+    }
+
+    /// 无 pending：徽标位非琥珀、tooltip 无追加语（updateBadge 默认关的语义透传）。
+    @Test func presentationNotPendingLeavesBadgePixelClear() throws {
+        let presentation = StatusIcon.presentation(
+            state: .active, scheme: .light, intake: .systemProxy, appUpdatePending: false)
+        let image = try #require(presentation.image)
+        #expect(!isUpdateBadgeAmber(try pixelColor(of: image, x: 15, y: 3)))
+        #expect(presentation.tooltip == "Tradewind · 运行中（系统代理已开启）")
+        #expect(presentation.alpha == 1)
+    }
+
+    /// stopped + pending：0.5 淡化照旧、徽标照画（批⑯ S1 D6 语义经 presentation 透传）。
+    @Test func presentationStoppedKeepsHalfAlphaAndBadge() throws {
+        let presentation = StatusIcon.presentation(
+            state: .stopped, scheme: .light, intake: .none, appUpdatePending: true)
+        let image = try #require(presentation.image)
+        #expect(isUpdateBadgeAmber(try pixelColor(of: image, x: 15, y: 3)))
+        #expect(presentation.tooltip == "Tradewind · 已停止 · 有新版本可用")
+        #expect(presentation.alpha == 0.5)
+    }
+
+    /// TUN 接入：tooltip 点名 TUN，active 绿点（15,15）不随措辞分支变化。
+    @Test func presentationCarriesTunIntake() throws {
+        let presentation = StatusIcon.presentation(
+            state: .active, scheme: .light, intake: .tun, appUpdatePending: false)
+        let image = try #require(presentation.image)
+        #expect(isProxyDotGreen(try pixelColor(of: image, x: 15, y: 15)))
+        #expect(presentation.tooltip == "Tradewind · 运行中（TUN 已开启）")
+        #expect(presentation.alpha == 1)
+    }
+
+    /// 三态 × pending 均产出图像且画布 20×20 point（合成管线不受决策入口影响）。
+    @Test func presentationRendersImageInAllStatesAndPending() throws {
+        for state in [StatusIconState.active, .idle, .stopped] {
+            for pending in [false, true] {
+                let presentation = StatusIcon.presentation(
+                    state: state, scheme: .light, intake: .none, appUpdatePending: pending)
+                let image = try #require(presentation.image)
+                #expect(image.size.width == 20)
+                #expect(image.size.height == 20)
+            }
+        }
+    }
 }
 
 /// 速率文本（demo fmtB 口径 + status item 形态）。
@@ -217,20 +272,46 @@ import Testing
 /// tooltip 文案自 AppDelegate.statusTooltip 原样搬入：三态基文案不变、pending 追加。
 @Suite struct StatusTooltipTests {
     @Test func threeStateBaseTextsUnchanged() {
-        #expect(StatusTooltip.text(.active, appUpdatePending: false)
+        #expect(StatusTooltip.text(.active, intake: .systemProxy, appUpdatePending: false)
             == "Tradewind · 运行中（系统代理已开启）")
-        #expect(StatusTooltip.text(.idle, appUpdatePending: false)
+        #expect(StatusTooltip.text(.idle, intake: .none, appUpdatePending: false)
             == "Tradewind · 运行中（系统代理已关闭）")
-        #expect(StatusTooltip.text(.stopped, appUpdatePending: false)
+        #expect(StatusTooltip.text(.stopped, intake: .none, appUpdatePending: false)
             == "Tradewind · 已停止")
     }
 
     @Test func pendingAppendsUpdateNotice() {
-        #expect(StatusTooltip.text(.active, appUpdatePending: true)
+        #expect(StatusTooltip.text(.active, intake: .systemProxy, appUpdatePending: true)
             == "Tradewind · 运行中（系统代理已开启） · 有新版本可用")
-        #expect(StatusTooltip.text(.idle, appUpdatePending: true)
+        #expect(StatusTooltip.text(.idle, intake: .none, appUpdatePending: true)
             == "Tradewind · 运行中（系统代理已关闭） · 有新版本可用")
-        #expect(StatusTooltip.text(.stopped, appUpdatePending: true)
+        #expect(StatusTooltip.text(.stopped, intake: .none, appUpdatePending: true)
             == "Tradewind · 已停止 · 有新版本可用")
+    }
+
+    /// 批⑰ S1：active 按接入来源措辞——纯 TUN、双开、以及来源缺失时的中性文案；
+    /// pending 追加语照常拼接。
+    @Test func activeTextNamesTheIntakeSource() {
+        #expect(StatusTooltip.text(.active, intake: .tun, appUpdatePending: false)
+            == "Tradewind · 运行中（TUN 已开启）")
+        #expect(StatusTooltip.text(.active, intake: .both, appUpdatePending: false)
+            == "Tradewind · 运行中（系统代理与 TUN 已开启）")
+        #expect(StatusTooltip.text(.active, intake: .none, appUpdatePending: false)
+            == "Tradewind · 运行中")
+        #expect(StatusTooltip.text(.active, intake: .tun, appUpdatePending: true)
+            == "Tradewind · 运行中（TUN 已开启） · 有新版本可用")
+        // idle / stopped 与接入来源无关，文案不随来源值变化
+        #expect(StatusTooltip.text(.idle, intake: .tun, appUpdatePending: false)
+            == "Tradewind · 运行中（系统代理已关闭）")
+        #expect(StatusTooltip.text(.stopped, intake: .both, appUpdatePending: false)
+            == "Tradewind · 已停止")
+    }
+
+    /// 双开关 → 来源的完整映射（与 PanelModel.intake「任一开即 active」同口径）。
+    @Test func intakeInitMapsTheTwoSwitches() {
+        #expect(StatusIntake(systemProxy: true, tun: true) == .both)
+        #expect(StatusIntake(systemProxy: true, tun: false) == .systemProxy)
+        #expect(StatusIntake(systemProxy: false, tun: true) == .tun)
+        #expect(StatusIntake(systemProxy: false, tun: false) == .none)
     }
 }

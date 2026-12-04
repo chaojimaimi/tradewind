@@ -176,15 +176,58 @@ enum StatusIcon {
         NSColor(Color.primary.opacity(0.2)).setStroke()
         ring.stroke()
     }
+
+    /// 状态栏项一次刷新要贴到 button 上的三个值（纯计算）。批⑰ S1 把 refreshIcon 的决策
+    /// 收敛到这里：图像 / 淡化 / tooltip 的映射无 NSStatusItem 也可单测，App 层只剩贴值。
+    struct Presentation {
+        let image: NSImage?
+        let alpha: CGFloat
+        let tooltip: String
+    }
+
+    /// 一次刷新的完整决策：图像（含更新徽标）+ 淡化 + tooltip 措辞，三值同源于一次调用。
+    static func presentation(state: StatusIconState, scheme: ColorScheme, intake: StatusIntake,
+                             appUpdatePending: Bool) -> Presentation {
+        Presentation(image: image(state, scheme: scheme, updateBadge: appUpdatePending),
+                     alpha: alpha(state),
+                     tooltip: StatusTooltip.text(state, intake: intake, appUpdatePending: appUpdatePending))
+    }
+}
+
+/// 接入来源：图标 active 的两种成因（系统代理 / TUN 至少一开，见 PanelModel.intake）。
+/// tooltip 据此措辞（批⑰ S1）。
+enum StatusIntake: Equatable {
+    case none
+    case systemProxy
+    case tun
+    case both
+
+    init(systemProxy: Bool, tun: Bool) {
+        switch (systemProxy, tun) {
+        case (true, true): self = .both
+        case (true, false): self = .systemProxy
+        case (false, true): self = .tun
+        case (false, false): self = .none
+        }
+    }
 }
 
 /// tooltip 三态文案 + 更新提醒追加语（批⑯ S1 从 AppDelegate.statusTooltip 提纯搬入：
 /// 判定纯函数可单测，App.refreshIcon 调用点只剩赋值）。
 enum StatusTooltip {
-    static func text(_ state: StatusIconState, appUpdatePending: Bool) -> String {
+    /// WHY intake（批⑰ S1）：active 的判据是「系统代理或 TUN 任一开启」，此前文案恒写
+    /// 「系统代理已开启」——纯 TUN 会话（系统代理关）悬停看到的与事实不符。
+    /// idle / stopped 与接入来源无关，文案不变。
+    static func text(_ state: StatusIconState, intake: StatusIntake, appUpdatePending: Bool) -> String {
         let base: String
         switch state {
-        case .active: base = "Tradewind · 运行中（系统代理已开启）"
+        case .active:
+            switch intake {
+            case .systemProxy: base = "Tradewind · 运行中（系统代理已开启）"
+            case .tun: base = "Tradewind · 运行中（TUN 已开启）"
+            case .both: base = "Tradewind · 运行中（系统代理与 TUN 已开启）"
+            case .none: base = "Tradewind · 运行中"
+            }
         case .idle: base = "Tradewind · 运行中（系统代理已关闭）"
         case .stopped: base = "Tradewind · 已停止"
         }

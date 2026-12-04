@@ -519,6 +519,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: 图标四态（v0.4.6）
 
+    /// 状态栏项的刷新输入汇总（批⑰ S1）：图标态 + 接入来源 + 壳自身更新提醒态 → 三个待赋值。
+    /// 独立成方法使「appUpdate.pending → 徽标 / tooltip」这段接线无需 NSStatusItem 即可单测；
+    /// refreshIcon 只负责贴值。scheme 由调用方传入（Theme.currentScheme 读 NSApp，测试进程里
+    /// 可能为 nil）。
+    func statusPresentation(scheme: ColorScheme) -> StatusIcon.Presentation {
+        StatusIcon.presentation(
+            state: model.iconState, // effective 系推导（v0.4.7：乐观值优先，点击即翻转）
+            scheme: scheme,
+            intake: StatusIntake(systemProxy: model.effectiveSysProxy, tun: model.effectiveTUN),
+            appUpdatePending: updateService?.appUpdate.pending == true)
+    }
+
     /// 图标刷新唯一写入点：合成图像（含代理绿点与更新徽标）+ 淡化 + 三态可辨 tooltip。
     /// WHY v0.4.6：色与形之外补 tooltip 文案兜底，悬停即可知运行/接入/停止。
     /// 批⑯ S1：壳自身更新提醒态（UpdateService.appUpdate.pending）→ 右上琥珀徽标 +
@@ -526,12 +538,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 不设 contentTintColor——对非 template 图是 no-op 死赋值（code-reviewer P3）。
     private func refreshIcon() {
         guard let button = statusItem?.button else { return }
-        let scheme = Theme.currentScheme()
-        let state = model.iconState // effective 系推导（v0.4.7：乐观值优先，点击即翻转）
-        let appUpdatePending = updateService?.appUpdate.pending == true
-        button.image = StatusIcon.image(state, scheme: scheme, updateBadge: appUpdatePending)
-        button.alphaValue = StatusIcon.alpha(state)
-        button.toolTip = StatusTooltip.text(state, appUpdatePending: appUpdatePending)
+        let presentation = statusPresentation(scheme: Theme.currentScheme())
+        button.image = presentation.image
+        button.alphaValue = presentation.alpha
+        button.toolTip = presentation.tooltip
         // 速率 title 随运行态翻转即时隐藏/显现（停止态清空，opt-in 开时）
         refreshRateTitle()
     }
