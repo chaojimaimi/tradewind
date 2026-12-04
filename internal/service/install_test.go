@@ -25,6 +25,10 @@ type fakeLaunchctl struct {
 
 func (f *fakeLaunchctl) Run(args ...string) error {
 	f.calls = append(f.calls, args)
+	// 批⑰ G4：空 args 先记录后显式拒绝——此前 args[0] 越界 panic，栈底是测试辅助而不是被测代码。
+	if len(args) == 0 {
+		return errors.New("fakeLaunchctl: empty args")
+	}
 	switch args[0] {
 	case "bootout":
 		if f.bootoutErr != nil {
