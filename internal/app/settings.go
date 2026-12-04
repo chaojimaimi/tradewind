@@ -143,6 +143,11 @@ func applySettingsMutationWith(ctx context.Context, home paths.Home, mutate func
 	if err := mutate(&settings); err != nil {
 		return err
 	}
+	// TUN 开启时翻开 allow_lan 在落盘前拒绝（批⑰ G2）：落盘后 reload 必被归一化器拒，
+	// 而「失败不回滚」会把 true 留在磁盘上。
+	if err := rejectAllowLanUnderTun(before, settings); err != nil {
+		return err
+	}
 	// SaveSettings 内含 Validate（含 mixed_port==gateway_port 互斥），非法值不落盘
 	if err := store.SaveSettings(home, settings); err != nil {
 		return err

@@ -235,6 +235,11 @@ func tunPrecheckConfig(home paths.Home) error {
 // 说"设置与状态"而不说"任何状态"：EnsureSecret 在全新安装上会顺手建好 secret 文件
 // （引导产物，start 同样会建）——除此之外此刻什么都还没动。
 func tunPrecheckError(err error) error {
+	var rej *service.Rejection
+	if errors.As(err, &rej) {
+		return fmt.Errorf("app: 当前配置不能用于 TUN 模式（TUN 未开启，未改动设置与状态），请修正后重试：%w%s",
+			err, tunPrecheckHint(rej))
+	}
 	return fmt.Errorf("app: 当前配置不能用于 TUN 模式（TUN 未开启，未改动设置与状态），请修正后重试：%w", err)
 }
 
