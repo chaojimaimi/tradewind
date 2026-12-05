@@ -3,11 +3,13 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -207,9 +209,7 @@ func TestCleanupResiduesTunBranchServiceRequest(t *testing.T) {
 	if st.Core.PID != 0 {
 		t.Fatalf("state PID = %d, want cleared", st.Core.PID)
 	}
-	if !processAlive(orphanPID) {
-		t.Fatal("orphan process must not be touched by user-mode kill")
-	}
+	assertOrphanStubUntouched(t, orphanPID, home, "orphan process must not be touched by user-mode kill")
 }
 
 // TestCleanupResiduesTunAnchorMissing 锚缺失（uninstall 半途角态）→ 报错指引，
@@ -231,31 +231,67 @@ func TestCleanupResiduesTunAnchorMissing(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "tun status") {
 		t.Fatalf("err = %v, want anchor-missing guidance", err)
 	}
-	if !processAlive(orphanPID) {
-		t.Fatal("orphan must NOT be killed (no EPERM kill attempt in corner state)")
+	assertOrphanStubUntouched(t, orphanPID, home, "orphan must NOT be killed (no EPERM kill attempt in corner state)")
+}
+
+// TestWaitOrphanStubLiveRejectsDeadStub 守卫自身语义：启动后立即退出、尚未回收的桩
+// （僵尸——仍回应 kill(pid, 0)，命令行已不可见）必须被判为「没活着」，不得放行。
+func TestWaitOrphanStubLiveRejectsDeadStub(t *testing.T) {
+	home := paths.Home(stubSocketDir(t))
+	argv0 := filepath.Join(home.String(), "bin", "mihomo")
+	cmd := exec.Command("/bin/sh", "-c", ":", "tw-orphan", "-d", home.String())
+	cmd.Args[0] = argv0
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("spawn dead stub: %v", err)
+	}
+	t.Cleanup(func() { _ = cmd.Wait() })
+	pid := cmd.Process.Pid
+	// 不 Wait：回收之后 kill(pid, 0) 才会 ESRCH，那就测不到「僵尸」这一半
+	deadline := time.Now().Add(3 * time.Second)
+	for !strings.HasPrefix(psState(pid), "Z") {
+		if time.Now().After(deadline) {
+			t.Fatalf("dead stub (pid %d) never became a zombie (ps stat=%q)", pid, psState(pid))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	err := waitOrphanStubLive(pid, home, 300*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "not a live mihomo-looking process") {
+		t.Fatalf("waitOrphanStubLive on a zombie = %v, want the not-live error", err)
 	}
 }
 
-// startCmdlineOrphan 起一个「可执行 basename=mihomo 且命令行含 -d <home>」的存活
+// TestOrphanStatLive 钉住状态列判据：僵尸与「退出中」都不算活，停住（T）算活——进程还在、
+// 身份完好，生产代码也只会 kill 不会 stop。退出中的真实进程没法稳定造出来（只能靠启动即被
+// 杀的桩去撞那段窗口），所以直接对判据列表测。
+func TestOrphanStatLive(t *testing.T) {
+	cases := []struct {
+		stat string
+		want bool
+	}{
+		{"S", true}, {"Ss", true}, {"SN", true}, {"S+", true}, {"U", true}, {"R", true}, {"I", true},
+		{"T", true},
+		{"UE", false}, {"Z", false}, {"", false},
+	}
+	for _, c := range cases {
+		if got := orphanStatLive(c.stat); got != c.want {
+			t.Errorf("orphanStatLive(%q) = %v, want %v", c.stat, got, c.want)
+		}
+	}
+}
+
+// startCmdlineOrphan 起一个「argv0 basename=mihomo 且命令行含 -d <home>」的存活
 // 进程（孤儿身份桩；TUN 分支只判身份/存活并走服务请求——桩客户端是 no-op，进程
-// 不被触碰）。批⑪ E7 起 pidCommandIsCore 只认 argv0 basename——旧夹具用 sh 当
-// argv0（命令行尾部拼 -d <home>）不再构成内核身份，故拷贝系统 sh 为临时
-// bin/mihomo 再运行：ps 命令行 = "<...>/bin/mihomo -c ... -d <home>"。
+// 不被触碰）。批⑪ E7 起 pidCommandIsCore 只认 argv0 basename，故直接执行系统 sh 并把
+// argv0 换成 <home>/bin/mihomo：ps 命令行 = "<...>/bin/mihomo -c ... -d <home>"。
+//
+// WHY 不再把 /bin/sh 拷成临时 bin/mihomo 来跑（批⑰ 更正）：macOS 27.2.1 上被拷贝的
+// 平台二进制触发 Launch Constraint Violation，启动即 SIGKILL——桩只在「退出中、命令行
+// 仍在」的短窗口里像活的，随后变僵尸，而僵尸也回应 kill(pid, 0)。
 func startCmdlineOrphan(t *testing.T, home paths.Home) int {
 	t.Helper()
-	binDir := filepath.Join(home.String(), "bin")
-	if err := os.MkdirAll(binDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	bin := filepath.Join(binDir, "mihomo")
-	data, err := os.ReadFile("/bin/sh")
-	if err != nil {
-		t.Fatalf("read /bin/sh: %v", err)
-	}
-	if err := os.WriteFile(bin, data, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(bin, "-c", "while :; do sleep 5; done", "tw-orphan", "-d", home.String())
+	argv0 := filepath.Join(home.String(), "bin", "mihomo")
+	cmd := exec.Command("/bin/sh", "-c", "while :; do sleep 5; done", "tw-orphan", "-d", home.String())
+	cmd.Args[0] = argv0
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("spawn orphan stub: %v", err)
 	}
@@ -263,7 +299,81 @@ func startCmdlineOrphan(t *testing.T, home paths.Home) int {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	})
+	// 桩必须真的活着：启动即死的桩要在这里就报清楚——放过去的话要到很晚才红，
+	// 报出来的多半是「孤儿被碰」，看着像生产 bug
+	if err := waitOrphanStubLive(cmd.Process.Pid, home, 3*time.Second); err != nil {
+		t.Fatalf("orphan stub: %v", err)
+	}
 	return cmd.Process.Pid
+}
+
+// orphanStubSettle 起桩后的复核等待：先判一次活着，再等这么久复核一次。
+const orphanStubSettle = 500 * time.Millisecond
+
+// waitOrphanStubLive 等孤儿桩活过来：先等「活着且命令行构成内核身份」成立，再复核一次
+// （总上限 ≈ timeout）。复核是第二道：第一道是 orphanStubLive 连「退出中」都不算活。
+func waitOrphanStubLive(pid int, home paths.Home, timeout time.Duration) error {
+	settle := orphanStubSettle
+	if settle > timeout/2 {
+		settle = timeout / 2
+	}
+	deadline := time.Now().Add(timeout - settle)
+	for !orphanStubLive(pid, home) {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("pid %d is not a live mihomo-looking process (ps stat=%q, command=%q)",
+				pid, psState(pid), processCommand(pid))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(settle)
+	if !orphanStubLive(pid, home) {
+		return fmt.Errorf("pid %d is not a live mihomo-looking process right after launch (ps stat=%q)",
+			pid, psState(pid))
+	}
+	return nil
+}
+
+// orphanStatLive ps 状态列（ps -o stat=）表示「活着」：非空、不是僵尸（Z）、不在退出中
+// （macOS ps 的附加标志 E = the process is trying to exit）。
+// WHY 连「退出中」也算不活：启动即被杀的桩会先以「U + E、命令行仍在」出现，这段窗口实测
+// 84ms～1007ms 不等（macOS 27.2.1），只看 Z 或只等固定时长都会放行它。
+func orphanStatLive(stat string) bool {
+	return stat != "" && !strings.ContainsAny(stat, "ZE")
+}
+
+// orphanStubLive 桩进程此刻活着且命令行构成内核身份。
+// WHY 不用 processAlive：它是 kill(pid, 0)，对本测试自己拉起、尚未回收的僵尸子进程同样返回 true。
+func orphanStubLive(pid int, home paths.Home) bool {
+	if !orphanStatLive(psState(pid)) {
+		return false
+	}
+	return pidCommandIsCore(pid, home)
+}
+
+// assertOrphanStubUntouched 收尾断言：盯一小段窗口，桩一旦不活着立即判红。
+// WHY 不是单次判定：被杀的进程在 SIGKILL 返回后几毫秒才变成僵尸（实测 3～5ms），
+// 单次判定若落在那几毫秒里就漏检；活着的桩在整个窗口里恒为活。
+func assertOrphanStubUntouched(t *testing.T, pid int, home paths.Home, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for {
+		if !orphanStubLive(pid, home) {
+			t.Fatal(msg)
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// psState 进程状态列（ps -o stat=，如 "S" / "UE" / "Z"）；进程不存在返回空串。
+func psState(pid int) string {
+	out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // TestDegradeRestartTunBranch degrade 分流（§2.4）：root 内核不能用户态 SIGTERM →
