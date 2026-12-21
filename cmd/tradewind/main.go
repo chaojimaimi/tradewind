@@ -293,7 +293,13 @@ func cmdSelfUpdate(home paths.Home, args []string) error {
 	case *withPanel:
 		_, _, err = app.SelfUpdatePanel(ctx, home, env)
 	case *withCore:
-		_, err = app.SelfUpdateCore(ctx, home, env)
+		// 批⑱：SelfUpdateCore 返回 (tag, note, err)——成功且 note 非空时补一行提示
+		// （TUN 漂移态/特权服务副本陈旧指引；进度主体已由编排打印）
+		var note string
+		_, note, err = app.SelfUpdateCore(ctx, home, env)
+		if err == nil && note != "" {
+			fmt.Println("note: " + note)
+		}
 	default:
 		_, err = app.SelfUpdate(ctx, home, env)
 	}

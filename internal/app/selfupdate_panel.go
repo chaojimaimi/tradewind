@@ -72,6 +72,9 @@ func SelfUpdatePanel(ctx context.Context, home paths.Home, env selfUpdateEnv) (s
 	// 被删的存量态不得误报已最新（不满足则继续完整升级，顺带自愈残缺态）
 	if sc, scErr := readPanelSidecar(home); scErr == nil && sc.Tag == rel.Tag && uiDirReady(home) {
 		fmt.Fprintf(env.progress, "面板已是最新（%s），nothing to do\n", rel.Tag)
+		// 批⑱根因修复②：UpdatesState Panel 槽就地刷新（展示口径同检查侧：app_version
+		// 优先，缺则 tag）
+		refreshUpdatesSlotWarn(home, env.progress, updateSlotPanel, panelDisplayVersion(sc.AppVersion, rel.Tag), rel.Tag)
 		return rel.Tag, sc.AppVersion, nil
 	}
 	// 步 2：下载到 <home>/ui-update.tgz（0600，defer 删除）
@@ -122,7 +125,18 @@ func SelfUpdatePanel(ctx context.Context, home paths.Home, env selfUpdateEnv) (s
 	}
 	lock.Release()
 	fmt.Fprintf(env.progress, "panel self-updated -> %s（sidecar 落 %s）\n", rel.Tag, home.UIVersionFile())
+	// 批⑱根因修复②：UpdatesState Panel 槽就地刷新（app_version 为空则回退 tag）
+	refreshUpdatesSlotWarn(home, env.progress, updateSlotPanel, panelDisplayVersion(appVersion, rel.Tag), rel.Tag)
 	return rel.Tag, appVersion, nil
+}
+
+// panelDisplayVersion Panel 槽的展示口径（与 checkPanelUpdate 同源：app_version
+// 优先——人类可读；dist 无 appVersion 时回退 release tag）。
+func panelDisplayVersion(appVersion, tag string) string {
+	if appVersion == "" {
+		return tag
+	}
+	return appVersion
 }
 
 // cleanupPanelResidues 删除 stale tgz 与 ui.new（文件/目录形态均安全）。

@@ -36,18 +36,44 @@ func extractCoreVersion(out string) string {
 }
 
 // SelfUpdateCore 编排 `tradewind self-update --core`（batch3 §2.3 --core 序）。
-// 返回 updated_to（已是最新时为当前 tag）。失败自动回滚到 .prev（保留一版）。
-func SelfUpdateCore(ctx context.Context, home paths.Home, env selfUpdateEnv) (string, error) {
+// 返回 (updated_to, note, err)：note 是成功时的非致命提示（可为空）。形态分流
+// （批⑱）：settings 说 TUN 开 → selfUpdateCoreTunForm（selfupdate_core_tun.go：
+// 换盘用户侧 + 一键链 reinstall 同步 root 副本）；否则 selfUpdateCoreUserForm
+// （本文件既有管线，行为零变化）。
+func SelfUpdateCore(ctx context.Context, home paths.Home, env selfUpdateEnv) (string, string, error) {
+	if settingsTunEnabled(home) {
+		return selfUpdateCoreTunForm(ctx, home, env)
+	}
+	return selfUpdateCoreUserForm(ctx, home, env)
+}
+
+// tunReinstallNoteText user 形态换盘成功且特权服务已安装时的返回 note（JSON note
+// 字段承载；stderr 提醒行 tunCoreStaleReminder 措辞带反引号，独立保留不变）。
+const tunReinstallNoteText = "特权服务已安装——其内核副本仍是旧版，请执行 tradewind tun reinstall"
+
+// userFormSuccessNote user 形态成功臂的返回 note：特权服务已安装 → 其 root 内核
+// 副本仍是旧版（与 tunCoreStaleReminder 同一触发条件）；未安装 → 空。
+func userFormSuccessNote() string {
+	if !serviceConfigInstalled() {
+		return ""
+	}
+	return tunReinstallNoteText
+}
+
+// selfUpdateCoreUserForm 是 SelfUpdateCore 的用户态形态分支（batch3 §2.3 原管线；
+// 批⑱ 仅改名 + 适配三返回与 UpdatesState 就地刷新，行为零变化）。返回 updated_to
+// （已是最新时为当前 tag）。失败自动回滚到 .prev（保留一版）。
+func selfUpdateCoreUserForm(ctx context.Context, home paths.Home, env selfUpdateEnv) (string, string, error) {
 	// 步 1：上游 latest（公开仓，免鉴权）
 	client := env.newUpstreamClient()
 	rel, err := client.UpstreamLatestRelease(ctx)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	tag := rel.Tag
 	asset, ok := rel.AssetByName(coreAssetName(tag))
 	if !ok {
-		return "", fmt.Errorf("app: 上游 %s 缺资产 %s（名字不符中止）", tag, coreAssetName(tag))
+		return "", "", fmt.Errorf("app: 上游 %s 缺资产 %s（名字不符中止）", tag, coreAssetName(tag))
 	}
 	// 步 2：当前内核版本比对（运行中 /version 探针；未运行 bin/mihomo -v 本地回读，评审 P3）
 	if coreIsUpstreamVersion(ctx, home, env, tag) {
@@ -57,43 +83,45 @@ func SelfUpdateCore(ctx context.Context, home paths.Home, env selfUpdateEnv) (st
 		// 完整重装（重装尾段会把 sidecar 按 bin 重写，错配就此收敛）。
 		if coreBinSidecarConsistent(home) {
 			fmt.Fprintf(env.progress, "内核已是最新（%s），nothing to do\n", tag)
-			return tag, nil
+			// 批⑱：UpdatesState 就地刷新——壳 status --json 拉 state 快照，不刷新则升级后仍报旧版
+			refreshUpdatesSlotWarn(home, env.progress, updateSlotCore, tag, tag)
+			return tag, "", nil
 		}
 		fmt.Fprintln(env.progress, "binary/sidecar mismatch; reinstalling")
 	}
 	// 拉回所需 exe 先解析（kickstart 分支不用，spawn 分支必需；快失败）
 	callerExe, err := env.executable()
 	if err != nil {
-		return "", fmt.Errorf("app: resolve executable: %w", err)
+		return "", "", fmt.Errorf("app: resolve executable: %w", err)
 	}
 	// 步 3：下载 → digest 优先校验（缺失降级）→ gunzip → 试运行 -v 回读
 	gzPath := home.Join("mihomo-update.gz")
 	defer os.Remove(gzPath)
 	fmt.Fprintf(env.progress, "downloading %s ...\n", asset.Name)
 	if err := downloadUpstreamAssetToFile(ctx, client, asset, gzPath); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if err := verifyUpstreamDigest(asset, gzPath); err != nil {
-		return "", err
+		return "", "", err
 	}
 	candidate := home.Join("mihomo-update.bin")
 	defer os.Remove(candidate)
 	if err := gunzipFile(gzPath, candidate); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if err := os.Chmod(candidate, 0o755); err != nil {
-		return "", fmt.Errorf("app: chmod candidate: %w", err)
+		return "", "", fmt.Errorf("app: chmod candidate: %w", err)
 	}
 	if out, err := env.runBinaryVersion(candidate, "-v"); err != nil ||
 		!strings.Contains(strings.SplitN(out, "\n", 2)[0], tag) {
-		return "", fmt.Errorf("app: 候选内核 -v 回读不含 %s；中止不动盘", tag)
+		return "", "", fmt.Errorf("app: 候选内核 -v 回读不含 %s；中止不动盘", tag)
 	}
 	// 步 4：内核运行中 → Stop 优雅停；.prev/.prev.sha256 保留一版回滚（三审 P3）
 	wasRunning := env.reachable(home)
 	if wasRunning {
 		fmt.Fprintln(env.progress, "core is running; stopping via graceful shutdown first...")
 		if err := env.stopCore(home); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	// 换盘锁段（批⑩ P2-3）=[prev 轮换 → swap → sidecar 重写]，acquireDaemonLock
@@ -104,17 +132,17 @@ func SelfUpdateCore(ctx context.Context, home paths.Home, env selfUpdateEnv) (st
 	lock, err := acquireDaemonLock(home)
 	if err != nil {
 		if wasRunning {
-			return "", failAfterStop(env, callerExe, err)
+			return "", "", failAfterStop(env, callerExe, err)
 		}
-		return "", err
+		return "", "", err
 	}
 	// 批⑫ B4：换盘段失败统一收口——内核已停时 best-effort 拉回（旧文件已恢复），
 	// 错误里明确告知内核已停；未运行分支维持原错误。
-	abort := func(err error) (string, error) {
+	abort := func(err error) (string, string, error) {
 		if wasRunning {
-			return "", failAfterStop(env, callerExe, err)
+			return "", "", failAfterStop(env, callerExe, err)
 		}
-		return "", err
+		return "", "", err
 	}
 	prev, prevSidecar := home.Bin()+".prev", home.Sidecar()+".prev.sha256"
 	hasPrev := false
@@ -155,21 +183,23 @@ func SelfUpdateCore(ctx context.Context, home paths.Home, env selfUpdateEnv) (st
 	if !wasRunning {
 		fmt.Fprintln(env.progress, "core replaced (sidecar rewritten); takes effect on next start（下次启动生效）")
 		tunCoreStaleReminder(env.progress)
-		return tag, nil
+		refreshUpdatesSlotWarn(home, env.progress, updateSlotCore, tag, tag)
+		return tag, userFormSuccessNote(), nil
 	}
 	// 步 5：拉回内核（同主体步 7 分支）→ /version 握手且版本 == tag
 	bringBack := func() error { return bringCoreBack(env, callerExe) }
 	if err := bringBack(); err != nil {
-		return "", coreRollback(ctx, env, home, hasPrev, prev, prevSidecar, bringBack)
+		return "", "", coreRollback(ctx, env, home, hasPrev, prev, prevSidecar, bringBack)
 	}
 	secret := store.ReadSecret(home)
 	if !env.waitReady(home, secret, selfUpdateHandshakeTimeout) || !coreVersionMatchesTag(env, home, tag) {
 		// 步 6：失败自动回滚 → 再拉回 → 报错（不硬编码版本号）
-		return "", coreRollback(ctx, env, home, hasPrev, prev, prevSidecar, bringBack)
+		return "", "", coreRollback(ctx, env, home, hasPrev, prev, prevSidecar, bringBack)
 	}
 	fmt.Fprintf(env.progress, "core self-updated -> %s, core restarted\n", tag)
 	tunCoreStaleReminder(env.progress)
-	return tag, nil
+	refreshUpdatesSlotWarn(home, env.progress, updateSlotCore, tag, tag)
+	return tag, userFormSuccessNote(), nil
 }
 
 // tunCoreStaleReminder self-update --core 真正换盘成功后的提醒（batch6 真机
@@ -345,16 +375,16 @@ func SelfUpdateJSONLine(ctx context.Context, home paths.Home, withCore bool) str
 
 // selfUpdateCoreJSONLine 是 --core 流的 JSON 行可注入编排形态（测试以假 env 构造）。
 func selfUpdateCoreJSONLine(ctx context.Context, home paths.Home, env selfUpdateEnv) string {
-	tag, err := SelfUpdateCore(ctx, home, env)
+	tag, note, err := SelfUpdateCore(ctx, home, env)
 	if err != nil {
 		return jsonErrorLine(err)
 	}
-	return marshalSelfUpdateOK(tag)
+	return marshalSelfUpdateOK(tag, note)
 }
 
-// marshalSelfUpdateOK 序列化成功行 {"ok":true,"updated_to":tag}。
-func marshalSelfUpdateOK(tag string) string {
-	data, merr := json.Marshal(selfUpdateOKJSON{OK: true, UpdatedTo: tag})
+// marshalSelfUpdateOK 序列化成功行 {"ok":true,"updated_to":tag[,"note":...]}。
+func marshalSelfUpdateOK(tag, note string) string {
+	data, merr := json.Marshal(selfUpdateOKJSON{OK: true, UpdatedTo: tag, Note: note})
 	if merr != nil {
 		return jsonErrorLine(merr)
 	}

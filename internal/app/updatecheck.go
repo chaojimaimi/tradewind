@@ -171,6 +171,46 @@ func saveUpdatesState(home paths.Home, new *store.UpdatesState) error {
 	return store.SaveState(home, st)
 }
 
+// 批⑱：updates 快照槽位索引（与 CheckAllUpdates 的写入序 / updateComponentLabel
+// 索引同源——self-update 三家族成功后就地刷新对应组件槽）。
+const (
+	updateSlotCLI   = 0
+	updateSlotCore  = 1
+	updateSlotPanel = 2
+)
+
+// refreshComponentAfterSelfUpdate self-update 成功后就地刷新单个组件的 updates 快照
+// （不出网：latest 用本次编排已知的 tag；CheckedAt 与 notified_tag 簿记原值保留——
+// 升级不构成一次检查，也绝不吞掉/触发通知。st.Updates 为 nil（从未检查过）→ 跳过。
+// 失败由调用方降级为 warning：升级本身已成功。）
+func refreshComponentAfterSelfUpdate(home paths.Home, slot int, current, latest string, available bool) error {
+	lock, err := AcquireMutationLock(home)
+	if err != nil {
+		return err
+	}
+	defer lock.Release()
+	st, err := store.LoadState(home)
+	if err != nil {
+		return err
+	}
+	if st.Updates == nil {
+		return nil // 从未检查过：无快照可刷新（下次 update check 重建整节）
+	}
+	slots := []*store.ComponentUpdate{&st.Updates.CLI, &st.Updates.Core, &st.Updates.Panel}
+	old := slots[slot].NotifiedTag // 簿记原值保留：升级不是一次检查，不得吞掉/触发通知
+	// 经指针写回（重新绑定切片槽不会改到 st.Updates 的字段）
+	*slots[slot] = store.ComponentUpdate{Current: current, Latest: latest, Available: available, NotifiedTag: old}
+	return store.SaveState(home, st)
+}
+
+// refreshUpdatesSlotWarn 是 refreshComponentAfterSelfUpdate 的成功臂封装：失败
+// 降级为 progress warning（升级本身已成功，快照刷新失败不推翻主线）。
+func refreshUpdatesSlotWarn(home paths.Home, progress io.Writer, slot int, current, latest string) {
+	if err := refreshComponentAfterSelfUpdate(home, slot, current, latest, false); err != nil {
+		fmt.Fprintf(progress, "warning: 更新快照刷新失败（不影响升级结果）: %v\n", err)
+	}
+}
+
 // checkCLIUpdate 命令行组件：current=version.Version（dev → 跳过记错，不出网）；
 // latest=tradewind 仓 LatestRelease；判定 tag 不等（F1 同款，不猜 semver）。
 func checkCLIUpdate(ctx context.Context, home paths.Home) (store.ComponentUpdate, error) {
@@ -195,16 +235,35 @@ func checkCLIUpdate(ctx context.Context, home paths.Home) (store.ComponentUpdate
 
 // checkCoreUpdate 内核组件：current 看盘上二进制（bin/mihomo -v 首行，下次要跑的），
 // 不看运行中；bin 缺失 → error「内核未安装」。latest=mihomo 上游（无 token 客户端）。
+// 批⑱ 形态分流：TUN 形态（settings.tun_enabled）的检查口径跟随特权服务实际运行的
+// root 内核副本（锚 core_bin）——否则换盘只更新用户侧副本时 available 恒真。锚缺失
+// （漂移态）回落用户侧 bin（与 self-update TUN 分支的漂移口径一致）；锚在但回读
+// 失败 → 显式报错不静默回落——TUN 形态下用户侧 bin 不是服务实际运行的那份。
 func checkCoreUpdate(ctx context.Context, home paths.Home) (store.ComponentUpdate, error) {
 	comp := store.ComponentUpdate{}
-	if _, err := os.Stat(home.Bin()); err != nil {
-		return comp, errors.New("内核未安装")
+	if settingsTunEnabled(home) {
+		if cfg, ok := loadTunAnchor(); ok {
+			out, err := runBinaryVersionOutput(cfg.CoreBin, "-v")
+			if err != nil {
+				return comp, fmt.Errorf("root 内核副本版本回读失败: %w", err)
+			}
+			// 评审 P3-1（批⑱折入）：空回读同样显式报错不回落——与 rootCoreCopyVersion
+			// 的「未知」口径对齐；静默回落用户侧会让 TUN 检查报最新而服务实跑旧 root 副本
+			if comp.Current = extractCoreVersion(out); strings.TrimSpace(comp.Current) == "" {
+				return comp, errors.New("root 内核副本版本回读失败: -v 输出无版本 token")
+			}
+		}
 	}
-	out, err := runBinaryVersionOutput(home.Bin(), "-v")
-	if err != nil {
-		return comp, fmt.Errorf("内核版本回读失败: %w", err)
+	if comp.Current == "" {
+		if _, err := os.Stat(home.Bin()); err != nil {
+			return comp, errors.New("内核未安装")
+		}
+		out, err := runBinaryVersionOutput(home.Bin(), "-v")
+		if err != nil {
+			return comp, fmt.Errorf("内核版本回读失败: %w", err)
+		}
+		comp.Current = extractCoreVersion(out)
 	}
-	comp.Current = extractCoreVersion(out)
 	egress := func() *http.Client { return selfEgressClient(ctx, home) }
 	client := newUpstreamReleaseClient(egress)
 	rel, err := client.UpstreamLatestRelease(ctx)

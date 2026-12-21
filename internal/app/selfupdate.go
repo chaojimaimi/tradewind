@@ -59,6 +59,9 @@ type selfUpdateEnv struct {
 	spawnStart func(exe string) error
 	// runBinaryVersion 执行二进制并返回输出（--core 回读/payload version 探针缝隙）。
 	runBinaryVersion func(binPath string, args ...string) (string, error)
+	// chainTunReinstall TUN 形态内核自升级的一键链 reinstall（批⑱根因修复①：换盘
+	// 用户侧后由它同步 root 副本并重收敛 TUN 会话；测试注入记录式缝）。
+	chainTunReinstall func(paths.Home) error
 	// coreVersionProbe 运行中内核 /version 探针（--core 比对与握手专用缝隙）。
 	coreVersionProbe func(paths.Home) (string, bool)
 	// progress 步骤打印（人读模式 stdout / --json 模式 stderr，红线 2）。
@@ -80,8 +83,22 @@ func ProductionEnv(ctx context.Context, home paths.Home, progress io.Writer) sel
 		kickstart:         kickstartAgentCore,
 		spawnStart:        spawnDetachedCoreStart,
 		runBinaryVersion:  runBinaryVersionOutput,
+		chainTunReinstall: chainTunReinstallFor(progress),
 		coreVersionProbe:  coreVersionProbeFor(ctx, home),
 		progress:          progress,
+	}
+}
+
+// chainTunReinstallFor 生产链 reinstall 缝（批⑱根因修复①）：一键 tunInstallWith
+// (force=true)——reinstall 同步 root 副本 + 重收敛 TUN 会话。
+func chainTunReinstallFor(progress io.Writer) func(paths.Home) error {
+	return func(h paths.Home) error {
+		saved := os.Stdout
+		if f, ok := progress.(*os.File); ok {
+			os.Stdout = f // WHY：链内 tunInstallWith 直接 fmt.Println 写 stdout——--json 模式重定向到 stderr，守住「stdout 恒单行」红线；human 模式 progress==stdout 无变化
+		}
+		defer func() { os.Stdout = saved }()
+		return tunInstallWith(h, productionTunEnv(h), true)
 	}
 }
 
@@ -153,6 +170,9 @@ func SelfUpdate(ctx context.Context, home paths.Home, env selfUpdateEnv) (string
 	}
 	if !res.UpdateAvailable {
 		fmt.Fprintf(env.progress, "已是最新（%s == %s），nothing to do\n", res.Current, res.Latest)
+		// 批⑱根因修复②：UpdatesState 就地刷新——壳 status --json 拉 state 快照，
+		// 只有 update check 路径写它，self-update 成功不刷新则行永不变化
+		refreshUpdatesSlotWarn(home, env.progress, updateSlotCLI, res.Latest, res.Latest)
 		return res.Latest, nil
 	}
 	// 替换目标先解析（步 6 前置快失败）：plist 解析失败中止不猜，不动内核
@@ -226,6 +246,8 @@ func SelfUpdate(ctx context.Context, home paths.Home, env selfUpdateEnv) (string
 	}
 	// 步 9：app/ui 不替换（裁剪登记：app 终局 Sparkle，ui 随整包）
 	fmt.Fprintln(env.progress, "note: app/ui 不随 self-update 替换；如需同步请重新安装整包 tarball")
+	// 批⑱根因修复②：CLI 槽就地刷新（同「已是最新」早退臂）
+	refreshUpdatesSlotWarn(home, env.progress, updateSlotCLI, res.Latest, res.Latest)
 	return res.Latest, nil
 }
 
@@ -511,10 +533,12 @@ func sha256SumFile(path string) (string, error) {
 
 // --- --json 契约（红线 2：恒退出 0，stdout 仅最终一行；进度一律 stderr）---
 
-// selfUpdateOKJSON 是 `self-update --json` 的成功输出。
+// selfUpdateOKJSON 是 `self-update --json` 的成功输出（Note 为成功时的非致命提示，
+// 批⑱：主体流程恒空——只有 --core 的 TUN/user 形态会产生 note）。
 type selfUpdateOKJSON struct {
 	OK        bool   `json:"ok"`
 	UpdatedTo string `json:"updated_to"`
+	Note      string `json:"note,omitempty"`
 }
 
 // selfUpdateJSONLine 是主体流程 JSON 行的可注入编排形态（测试以假 env 构造——
@@ -524,5 +548,5 @@ func selfUpdateJSONLine(ctx context.Context, home paths.Home, env selfUpdateEnv)
 	if err != nil {
 		return jsonErrorLine(err)
 	}
-	return marshalSelfUpdateOK(tag)
+	return marshalSelfUpdateOK(tag, "")
 }
