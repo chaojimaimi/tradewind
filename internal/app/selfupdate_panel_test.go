@@ -17,6 +17,7 @@ import (
 
 	"github.com/chaojimaimi/tradewind/internal/paths"
 	"github.com/chaojimaimi/tradewind/internal/release"
+	"github.com/chaojimaimi/tradewind/internal/store"
 )
 
 // panelFixture 是面板升级链的假上游环境（metacubexd 仓 releases + octet-stream
@@ -145,12 +146,35 @@ func readSidecarFor(t *testing.T, home paths.Home) panelSidecar {
 // 二次运行 sidecar.tag 相等且 uiDirReady → 早返回不再下载。
 func TestSelfUpdatePanelFullFlowInstalls(t *testing.T) {
 	f := newPanelFixture(t)
+	// 预置 updates 快照（批⑱）：Panel 槽可更新 + 旧簿记 → 全链成功后就地刷新
+	st0 := store.DefaultState()
+	st0.Updates = &store.UpdatesState{
+		CheckedAt: 1737500000,
+		Panel:     store.ComponentUpdate{Current: "1.270.0", Latest: "v1.270.0", Available: true, NotifiedTag: "v1.270.0"},
+	}
+	if err := store.SaveState(f.home, st0); err != nil {
+		t.Fatal(err)
+	}
 	tag, appVersion, err := SelfUpdatePanel(context.Background(), f.home, f.env)
 	if err != nil {
 		t.Fatalf("SelfUpdatePanel: %v", err)
 	}
 	if tag != f.tag || appVersion != f.appVersion {
 		t.Fatalf("got (%s, %s), want (%s, %s)", tag, appVersion, f.tag, f.appVersion)
+	}
+	// 批⑱：Panel 槽就地刷新（Available=false、Current=app_version），簿记保留
+	st, lerr := store.LoadState(f.home)
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	if st.Updates == nil || st.Updates.Panel.Available || st.Updates.Panel.Current != f.appVersion {
+		t.Fatalf("panel updates slot = %+v, want refreshed (available=false, current=%s)", st.Updates.Panel, f.appVersion)
+	}
+	if st.Updates.Panel.Latest != f.tag || st.Updates.Panel.Error != "" {
+		t.Fatalf("panel updates slot = %+v, want latest=%s error cleared", st.Updates.Panel, f.tag)
+	}
+	if st.Updates.Panel.NotifiedTag != "v1.270.0" || st.Updates.CheckedAt != 1737500000 {
+		t.Fatalf("bookkeeping must be preserved: %+v", st.Updates)
 	}
 	// ui/ 落位且内容是新版
 	data, err := os.ReadFile(filepath.Join(f.home.UIDir(), "index.html"))
@@ -182,6 +206,14 @@ func TestSelfUpdatePanelFullFlowInstalls(t *testing.T) {
 	}
 	if f.downloaded() {
 		t.Fatal("up-to-date early return must not download the asset")
+	}
+	// 早退臂同样刷新 Panel 槽（幂等）
+	st2, lerr := store.LoadState(f.home)
+	if lerr != nil {
+		t.Fatal(lerr)
+	}
+	if st2.Updates.Panel.Available || st2.Updates.Panel.Current != f.appVersion {
+		t.Fatalf("early return must keep the slot refreshed: %+v", st2.Updates.Panel)
 	}
 }
 

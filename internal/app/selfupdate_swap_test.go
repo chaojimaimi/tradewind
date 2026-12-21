@@ -178,7 +178,7 @@ func TestSelfUpdateCoreMismatchedSidecarReinstalls(t *testing.T) {
 	}
 	env := c.env()
 	env.reachable = func(paths.Home) bool { return false }
-	tag, err := SelfUpdateCore(context.Background(), c.f.home, env)
+	tag, _, err := SelfUpdateCore(context.Background(), c.f.home, env)
 	if err != nil {
 		t.Fatalf("SelfUpdateCore: %v", err)
 	}
@@ -274,7 +274,7 @@ func TestSelfUpdateChainsAbortUnderBusyLock(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, uerr := SelfUpdateCore(context.Background(), c.f.home, c.env())
+		_, _, uerr := SelfUpdateCore(context.Background(), c.f.home, c.env())
 		holder.Release()
 		if uerr == nil || !strings.Contains(uerr.Error(), "another mutation") {
 			t.Fatalf("err = %v, want busy-lock abort", uerr)

@@ -155,7 +155,7 @@ func TestSelfUpdateCoreSwapsSidecarAndRestarts(t *testing.T) {
 	env := c.env()
 	env.reachable = func(paths.Home) bool { return true }
 	env.autostartOn = func() bool { return true }
-	tag, err := SelfUpdateCore(context.Background(), c.f.home, env)
+	tag, _, err := SelfUpdateCore(context.Background(), c.f.home, env)
 	if err != nil {
 		t.Fatalf("SelfUpdateCore: %v", err)
 	}
@@ -187,7 +187,7 @@ func TestSelfUpdateCoreNotRunningOnlySwaps(t *testing.T) {
 	pinServiceAnchor(t, false)
 	env := c.env()
 	env.reachable = func(paths.Home) bool { return false }
-	tag, err := SelfUpdateCore(context.Background(), c.f.home, env)
+	tag, _, err := SelfUpdateCore(context.Background(), c.f.home, env)
 	if err != nil {
 		t.Fatalf("SelfUpdateCore: %v", err)
 	}
@@ -213,7 +213,7 @@ func TestSelfUpdateCoreDigestMismatchAborts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = SelfUpdateCore(context.Background(), c.f.home, env)
+	_, _, err = SelfUpdateCore(context.Background(), c.f.home, env)
 	if err == nil || !strings.Contains(err.Error(), "digest 不符") {
 		t.Fatalf("err = %v, want digest mismatch abort", err)
 	}
@@ -227,7 +227,7 @@ func TestSelfUpdateCoreMissingDigestDegradesToTLS(t *testing.T) {
 	c := newCoreFixture(t)
 	c.withDigest = false
 	env := c.env()
-	tag, err := SelfUpdateCore(context.Background(), c.f.home, env)
+	tag, _, err := SelfUpdateCore(context.Background(), c.f.home, env)
 	if err != nil || tag != upstreamTag {
 		t.Fatalf("tag = %q, err = %v; want digest-missing degrade path", tag, err)
 	}
@@ -238,7 +238,7 @@ func TestSelfUpdateCoreCandidateVersionMismatchAborts(t *testing.T) {
 	c := newCoreFixture(t)
 	c.gzTag = upstreamOldTag // 资产内容是旧版本
 	env := c.env()
-	_, err := SelfUpdateCore(context.Background(), c.f.home, env)
+	_, _, err := SelfUpdateCore(context.Background(), c.f.home, env)
 	if err == nil || !strings.Contains(err.Error(), "中止不动盘") {
 		t.Fatalf("err = %v, want candidate readout abort", err)
 	}
@@ -258,7 +258,7 @@ func TestSelfUpdateCoreAlreadyLatestViaProbe(t *testing.T) {
 	pinServiceAnchor(t, true) // 已装特权服务，但"已是最新"没有换盘
 	env := c.env()
 	env.reachable = func(paths.Home) bool { return true }
-	tag, err := SelfUpdateCore(context.Background(), c.f.home, env)
+	tag, _, err := SelfUpdateCore(context.Background(), c.f.home, env)
 	if err != nil || tag != upstreamTag {
 		t.Fatalf("tag = %q, err = %v", tag, err)
 	}
@@ -288,14 +288,22 @@ func pinServiceAnchor(t *testing.T, installed bool) {
 }
 
 // TestSelfUpdateCoreRemindsTunReinstallWhenServiceInstalled 换盘成功且特权服务已
-// 安装 → 一行 reinstall 提醒（服务的 root 内核副本仍是旧版，tun on 前置检查会拦）。
+// 安装 → 一行 reinstall 提醒（服务的 root 内核副本仍是旧版，tun on 前置检查会拦），
+// 且成功返回值带同指引 note（批⑱：JSON note 字段承载，human/机器两路都有）。
 func TestSelfUpdateCoreRemindsTunReinstallWhenServiceInstalled(t *testing.T) {
 	c := newCoreFixture(t)
 	pinServiceAnchor(t, true)
 	env := c.env()
 	env.reachable = func(paths.Home) bool { return false }
-	if _, err := SelfUpdateCore(context.Background(), c.f.home, env); err != nil {
+	tag, note, err := SelfUpdateCore(context.Background(), c.f.home, env)
+	if err != nil {
 		t.Fatalf("SelfUpdateCore: %v", err)
+	}
+	if tag != upstreamTag {
+		t.Fatalf("tag = %q", tag)
+	}
+	if !strings.Contains(note, "tradewind tun reinstall") {
+		t.Fatalf("note = %q, want the reinstall note", note)
 	}
 	body := env.progress.(*strings.Builder).String()
 	if !strings.Contains(body, "tradewind tun reinstall") {
@@ -316,7 +324,7 @@ func TestSelfUpdateCoreAlreadyLatestViaLocalReadout(t *testing.T) {
 	}
 	env := c.env()
 	env.reachable = func(paths.Home) bool { return false }
-	tag, err := SelfUpdateCore(context.Background(), c.f.home, env)
+	tag, _, err := SelfUpdateCore(context.Background(), c.f.home, env)
 	if err != nil || tag != upstreamTag {
 		t.Fatalf("tag = %q, err = %v", tag, err)
 	}
@@ -333,7 +341,7 @@ func TestSelfUpdateCoreHandshakeFailureRollsBack(t *testing.T) {
 	env := c.env()
 	env.reachable = func(paths.Home) bool { return true }
 	env.waitReady = func(paths.Home, string, time.Duration) bool { return false }
-	_, err := SelfUpdateCore(context.Background(), c.f.home, env)
+	_, _, err := SelfUpdateCore(context.Background(), c.f.home, env)
 	if err == nil || !strings.Contains(err.Error(), "已回滚到 "+upstreamOldTag) {
 		t.Fatalf("err = %v, want rollback to readout version", err)
 	}
