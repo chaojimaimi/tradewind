@@ -167,6 +167,10 @@ tradewind tun uninstall   # 卸载特权服务（任何时候可用）
   `stale` 并提示，此时 `tun on` 与 `tun install` 都会被拦——执行 `tradewind tun reinstall`（`tun install`
   只做首次安装与幂等检查，不重装已安装的服务）。重装需在授权弹窗点「好」（批准后数秒内断流；
   取消则零改动）。
+- TUN 形态（`tun_enabled: true`）下 `self-update --core` 会一键完成两步：换盘用户侧副本后自动链
+  `tun reinstall` 同步 root 内核副本并重收敛会话（授权弹窗 + 数秒断流一次到位；取消授权则用户侧
+  新副本保留，重试升级不再重复下载，直接补弹授权）。用户态（TUN 关）升级成功后特权服务副本仍
+  陈旧，需手动 `tun reinstall`；TUN 形态的更新检查以 root 副本版本为准。
 - TUN 开启时 `tradewind start`（含开机自启）仍是用户态守护，内核由服务以 root 托管；系统代理
   开关与 TUN 相互独立、可同时开启。
 - `tun on|off` 任一步失败会自动回滚，并以非零退出码如实报告。
