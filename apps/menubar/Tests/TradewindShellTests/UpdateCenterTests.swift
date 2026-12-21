@@ -143,6 +143,14 @@ private let checkLineFull = #"{"checked_at":1700000100,"cli":{"current":"0.5.0-m
         #expect(UpdateCenterLogic.checkedAtLabel(0) == "无") // 全组件失败轮 Go 置 0
         #expect(UpdateCenterLogic.checkedAtLabel(1_700_000_000) != "无") // 有值：本地时间形态
     }
+
+    @Test func coreSubtitleOnlyInTunForm() {
+        // batch⑱：TUN 开 → reinstall 语义预告副文案；关/旧 CLI 缺键 → nil（保守口径不误标）
+        #expect(UpdateCenterLogic.coreSubtitle(tunEnabled: true)
+                == "TUN 形态：升级将同步 root 内核副本（弹授权窗，代理短暂中断）")
+        #expect(UpdateCenterLogic.coreSubtitle(tunEnabled: false) == nil)
+        #expect(UpdateCenterLogic.coreSubtitle(tunEnabled: nil) == nil)
+    }
 }
 
 // MARK: - 批⑯ S1（壳自身新版本菜单项文案）
@@ -171,19 +179,22 @@ private let checkLineFull = #"{"checked_at":1700000100,"cli":{"current":"0.5.0-m
         #expect(report.panel?.available == true)
     }
 
-    @Test func selfUpdateRoutesArgumentsAnd180sTimeout() async throws {
+    @Test func selfUpdateRoutesArgumentsAndTimeoutTiers() async throws {
         let fake = UpdateCenterRunner(statusLine: statusPlainLine,
                                       selfUpdateLine: #"{"ok":true,"updated_to":"v9.9.9"}"#)
         let bridge = CoreBridge(runner: fake)
-        try await bridge.selfUpdateJSON()
-        try await bridge.selfUpdateCoreJSON()
-        try await bridge.selfUpdatePanelJSON()
+        let cli = try await bridge.selfUpdateJSON()
+        let core = try await bridge.selfUpdateCoreJSON()
+        let panel = try await bridge.selfUpdatePanelJSON()
+        #expect(cli.ok == true) // report 返回面（batch⑱：不再丢弃解码结果）
+        #expect(core.ok == true && panel.ok == true)
+        #expect(cli.note == nil && core.note == nil && panel.note == nil) // 缺 note 键容忍
         #expect(fake.calls == [
             ["self-update", "--json"],
             ["self-update", "--core", "--json"],
             ["self-update", "--panel", "--json"],
         ])
-        #expect(fake.timeouts == [180, 180, 180]) // 内核停启/回滚/换目录全链的再加长档
+        #expect(fake.timeouts == [180, 420, 180]) // cli/panel 180 档；core 420 档（TUN 一键链 reinstall 最坏 ~285s）
     }
 
     @Test func selfUpdateErrorLineSurfacesCliMessage() async {
@@ -263,6 +274,48 @@ private let checkLineFull = #"{"checked_at":1700000100,"cli":{"current":"0.5.0-m
         #expect(calls[Self.loadCalls.count] == ["self-update", "--panel", "--json"])
         #expect(Self.loadCallsUnordered(Array(calls.suffix(Self.loadCalls.count))) == Self.loadCallsUnordered(Self.loadCalls)) // 完成后再 refresh（updates 节重同步）
         #expect(fake.timeouts == [180])
+    }
+
+    @Test func coreUpdateSurfacesNoteInToast() async throws {
+        // batch⑱：self-update 成功输出可选 note 附注（TUN 形态服务未安装漂移提示等）
+        // ——原样透传 toast，不掺壳侧措辞（error 字段口径一致）
+        let note = "特权服务未安装：TUN 形态副本未同步，重开 TUN 后恢复"
+        let fake = UpdateCenterRunner(
+            statusLine: statusWithUpdatesLine,
+            selfUpdateLine: #"{"ok":true,"updated_to":"v9.9.9","note":"\#(note)"}"#)
+        let model = await loadedModel(fake)
+        await model.updateComponent(.core)
+        #expect(model.toast == note) // note 原文
+        #expect(model.updateBusy == nil)
+        #expect(fake.timeouts == [420]) // core 升级 420s 档
+    }
+
+    @Test func coreUpdateWithoutNoteFallsBackToDefaultToast() async throws {
+        // 缺 note 键（常规成功形态）→ 默认「代理内核升级完成」文案
+        let fake = UpdateCenterRunner(
+            statusLine: statusWithUpdatesLine,
+            selfUpdateLine: #"{"ok":true,"updated_to":"v9.9.9"}"#)
+        let model = await loadedModel(fake)
+        await model.updateComponent(.core)
+        #expect(model.toast == "代理内核升级完成")
+        #expect(fake.timeouts == [420])
+    }
+
+    @Test func loadRetainsTunEnabledFromStatus() async {
+        // batch⑱：关于页内核行副文案数据面——status tun 节 → tunEnabled 保留；
+        // 旧 CLI 缺 tun 节 / disabled → nil / false 如实落位（SettingsModel.load 口径）
+        let tunLine = statusPlainLine.replacingOccurrences(
+            of: #""panel_url":""}"#,
+            with: #""panel_url":"","tun":{"enabled":true,"running":true}}"#)
+        let withTun = await loadedModel(UpdateCenterRunner(statusLine: tunLine))
+        #expect(withTun.tunEnabled == true)
+        let disabledLine = tunLine.replacingOccurrences(
+            of: #""tun":{"enabled":true,"running":true}"#,
+            with: #""tun":{"enabled":false,"running":false}"#)
+        let disabled = await loadedModel(UpdateCenterRunner(statusLine: disabledLine))
+        #expect(disabled.tunEnabled == false)
+        let legacy = await loadedModel(UpdateCenterRunner(statusLine: statusPlainLine))
+        #expect(legacy.tunEnabled == nil) // 缺 tun 节（版本偏斜容忍）
     }
 
     @Test func updateComponentFailureSurfacesCliMessageWithoutRefresh() async throws {
