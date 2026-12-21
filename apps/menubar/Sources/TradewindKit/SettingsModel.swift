@@ -104,6 +104,9 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var intervalMode = GeneralPaneLogic.defaultIntervalMode
     /// 关于页数据源（status --json 附带读取，避免二次探测）
     @Published private(set) var coreVersion: String?
+    /// TUN 形态开关（batch⑱：关于页内核行动态副文案数据面）。nil=旧 CLI 缺 tun 节
+    ///（版本偏斜容忍，coreVersion 同口径）。
+    @Published private(set) var tunEnabled: Bool?
     @Published private(set) var currentProfileName: String?
     @Published private(set) var busy = false
     /// 操作结果提示（3s 自动清除，PanelModel.toast 同形）
@@ -161,6 +164,7 @@ final class SettingsModel: ObservableObject {
         if let report = try? await statusRead {
             coreVersion = report.core.version.isEmpty ? nil : report.core.version
             currentProfileName = report.profile.name.isEmpty ? nil : report.profile.name
+            tunEnabled = report.tun?.enabled // batch⑱：Tun.enabled 非可选、tun 节可选（缺节落 nil）
             updates = report.updates // 批⑧：更新中心数据源同步（nil=从未检查过，如实覆盖）
         }
     }
@@ -182,7 +186,8 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    /// 组件升级（self-update [组件]，180s 写档）：busy 行转圈 + 总闸门防重入；
+    /// 组件升级（self-update [组件]，180s 写档；core 走 420s 档——TUN 形态一键链
+    /// reinstall 见 CoreBridge.selfUpdateCoreTimeout）：busy 行转圈 + 总闸门防重入；
     /// 成功后重拉权威态（updates 节/内核版本随升级重同步）。CLI 行升级会短暂中断
     /// 代理连接（内核停止后拉起，与终端语义一致——按钮文案标注，方案 §2.6）。
     func updateComponent(_ component: UpdateComponent) async {
@@ -190,12 +195,15 @@ final class SettingsModel: ObservableObject {
         updateBusy = component
         defer { updateBusy = nil }
         do {
+            let report: EnhanceOKReport
             switch component {
-            case .cli: try await bridge.selfUpdateJSON()
-            case .core: try await bridge.selfUpdateCoreJSON()
-            case .panel: try await bridge.selfUpdatePanelJSON()
+            case .cli: report = try await bridge.selfUpdateJSON()
+            case .core: report = try await bridge.selfUpdateCoreJSON()
+            case .panel: report = try await bridge.selfUpdatePanelJSON()
             }
-            showToast("\(component.title)升级完成")
+            // batch⑱：CLI note 附注原样透传（不掺壳侧措辞，error 字段口径一致）；
+            // 缺键（enhance 同模型的常规成功）落默认文案
+            showToast(report.note ?? "\(component.title)升级完成")
             await load() // 完成后再 refresh：updates 节/内核版本重同步
         } catch CoreBridgeError.cliMessage(let message) {
             // CLI error 字段文案透传（batch3 §3.4 口径：--json 恒退出 0，失败在 stdout JSON）

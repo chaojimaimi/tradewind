@@ -109,4 +109,12 @@ enum UpdateCenterLogic {
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(checkedAt)))
     }
+
+    /// TUN 形态内核行副文案（batch⑱：一键链 reinstall 语义预告——升级将同步 root
+    /// 内核副本，弹授权窗 + 代理短暂中断）；tunEnabled 非 true（缺键/未开启）→ nil
+    ///（GeneralPaneLogic.allowLanDisabled 同款保守口径，不误标旧 CLI 场景）。
+    static func coreSubtitle(tunEnabled: Bool?) -> String? {
+        guard tunEnabled == true else { return nil }
+        return "TUN 形态：升级将同步 root 内核副本（弹授权窗，代理短暂中断）"
+    }
 }

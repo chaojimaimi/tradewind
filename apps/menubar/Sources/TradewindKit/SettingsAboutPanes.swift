@@ -228,7 +228,7 @@ struct AboutPane: View {
             componentUpdateSection
                 .padding(.top, 14)
             VStack(spacing: 0) {
-                kv(label: "代理内核", value: "mihomo \(model.coreVersion ?? "—")（外挂 · self-update --core 可升级，失败自动回滚）")
+                kv(label: "代理内核", value: "mihomo \(model.coreVersion ?? "—")（外挂 · self-update --core 可升级；用户态失败自动回滚，TUN 形态一键同步 root 副本）")
                 kv(label: "Bundle ID", value: bundleID, monospaced: true)
                 repoRow
                 kv(label: "开源许可", value: "MIT")
@@ -312,12 +312,19 @@ struct AboutPane: View {
     }
 
     /// 组件行：WHY CLI 行副文案标注连接中断——self-update 停内核再拉起，与终端
-    /// 升级语义一致（方案 §2.6 风险条目登记）；升级钮禁用面 = 桥不可用/非 available/
-    /// 任一更新操作在途（updateCenterBusy 总闸门）。
+    /// 升级语义一致（方案 §2.6 风险条目登记）；batch⑱ core 行 TUN 形态动态副文案
+    ///（UpdateCenterLogic.coreSubtitle，tunEnabled 数据源 = model）；panel 行无副文案。
+    /// 升级钮禁用面 = 桥不可用/非 available/任一更新操作在途（updateCenterBusy 总闸门）。
     private func componentRow(_ component: UpdateComponent) -> some View {
         let view = model.updates?.view(for: component)
+        let subtitle: String?
+        switch component {
+        case .cli: subtitle = "升级会短暂中断代理连接（内核停止后拉起）"
+        case .core: subtitle = UpdateCenterLogic.coreSubtitle(tunEnabled: model.tunEnabled)
+        case .panel: subtitle = nil
+        }
         return SettingsRow(label: component.title,
-                           subtitle: component == .cli ? "升级会短暂中断代理连接（内核停止后拉起）" : nil,
+                           subtitle: subtitle,
                            boldLabel: true) {
             HStack(spacing: 10) {
                 Text(componentVersionText(view))

@@ -16,9 +16,14 @@ struct EnhanceSlotReport: Codable, Equatable {
 }
 
 /// `enhance set|clear --json` 解码模型：`{"ok":true}` 或 `{"error":...}`。
+/// batch⑱：self-update --json 成功输出可选附注 `{"ok":true,"updated_to":...,"note":...}`
+/// 同用本模型——note 仅特定场景非空（TUN 形态服务未安装的漂移提示），enhance 用例
+/// 与旧 CLI 恒缺键 → nil（纯可选键，decodeJSON 缺键容忍）。
 struct EnhanceOKReport: Codable, Equatable {
     let ok: Bool?
     let error: String?
+    /// 成功附注（原样透传 toast，不掺壳侧措辞——error 字段口径一致）。
+    let note: String?
 
     static func decode(_ line: String, label: String) throws -> EnhanceOKReport {
         let report = try decodeJSON(EnhanceOKReport.self, line: line, label: label)

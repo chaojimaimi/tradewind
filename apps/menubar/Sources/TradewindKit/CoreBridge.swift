@@ -466,9 +466,13 @@ final class CoreBridge {
     /// 更新检查超时（批⑧ §2.2）：单组件 30s 闸门 × 三组件串行最坏 ~90s，120s 留裕量。
     static let updateCheckTimeout: TimeInterval = 120
 
-    /// 组件升级超时（批⑧ §2.6）：CLI 行含内核停启握手、内核行含握手失败回滚、面板行
-    /// 含下载/校验/解包/换目录全链——写动词 runWithTimeout 先例的再加长档（65s 档不够）。
+    /// 组件升级超时（批⑧ §2.6）：CLI 行含内核停启握手、面板行含下载/校验/解包/换目录
+    /// 全链——写动词 runWithTimeout 先例的再加长档（65s 档不够）。CLI/panel 档。
     static let selfUpdateTimeout: TimeInterval = 180
+
+    /// 内核组件升级超时（batch⑱）：TUN 形态一键链 reinstall = 下载 60s + 授权弹窗
+    /// 120s + 脚本验证 + 会话重收敛，最坏约 285s，420s 留余量（180s 档会误杀半完成态）。
+    static let selfUpdateCoreTimeout: TimeInterval = 420
 
     /// `update check --json`：恒退出 0 契约——错误折进组件 error 字段（部分成功也要展示）。
     func updateCheckJSON() async throws -> UpdateCenterReport {
@@ -478,27 +482,30 @@ final class CoreBridge {
     }
 
     /// `self-update --json`（CLI 组件升级：停内核再拉起，代理连接短暂中断——按钮文案标注）。
-    func selfUpdateJSON() async throws {
-        try await runSelfUpdate(["self-update", "--json"])
+    /// 返回解码 report（batch⑱：note 附注透传 toast 的数据面）。
+    func selfUpdateJSON() async throws -> EnhanceOKReport {
+        try await runSelfUpdate(["self-update", "--json"], timeout: Self.selfUpdateTimeout)
     }
 
-    /// `self-update --core --json`（内核升级，握手失败自动回滚）。
-    func selfUpdateCoreJSON() async throws {
-        try await runSelfUpdate(["self-update", "--core", "--json"])
+    /// `self-update --core --json`（内核升级：用户态握手失败自动回滚；TUN 形态
+    /// 一键链 reinstall，batch⑱）。420s core 档（TUN 链最坏 ~285s，selfUpdateCoreTimeout 注释）。
+    func selfUpdateCoreJSON() async throws -> EnhanceOKReport {
+        try await runSelfUpdate(["self-update", "--core", "--json"], timeout: Self.selfUpdateCoreTimeout)
     }
 
     /// `self-update --panel --json`（网页面板升级，无需重启守护）。
-    func selfUpdatePanelJSON() async throws {
-        try await runSelfUpdate(["self-update", "--panel", "--json"])
+    func selfUpdatePanelJSON() async throws -> EnhanceOKReport {
+        try await runSelfUpdate(["self-update", "--panel", "--json"], timeout: Self.selfUpdateTimeout)
     }
 
     /// self-update 共用执行与解码：--json 恒退出 0 契约（结果/错误均为 stdout 单行 JSON，
     /// 进度走 stderr），EnhanceOKReport 同款 ok/error 契约复用——error 字段非空抛
-    /// cliMessage 透传文案（错误信息不掺壳侧措辞，批③先例）。
-    private func runSelfUpdate(_ args: [String]) async throws {
-        let output = try await runner.runWithTimeout(args, timeout: Self.selfUpdateTimeout)
-        _ = try EnhanceOKReport.decode(output.trimmingCharacters(in: .whitespacesAndNewlines),
-                                       label: "self-update")
+    /// cliMessage 透传文案（错误信息不掺壳侧措辞，批③先例）。report 返回消费方
+    ///（note 附注透传）。
+    private func runSelfUpdate(_ args: [String], timeout: TimeInterval) async throws -> EnhanceOKReport {
+        let output = try await runner.runWithTimeout(args, timeout: timeout)
+        return try EnhanceOKReport.decode(output.trimmingCharacters(in: .whitespacesAndNewlines),
+                                          label: "self-update")
     }
 
     // MARK: 增强链桥（M3 批③ B2：双轨制 F11——壳一切经 CLI，绝不直接写槽文件；
